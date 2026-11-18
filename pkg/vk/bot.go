@@ -865,42 +865,26 @@ func CreateKeyboard(buttons [][]map[string]interface{}) map[string]interface{} {
 	}
 }
 
-func CreateCommandKeyboard(triggers []Trigger) map[string]interface{} {
-	rows := [][]map[string]interface{}{
-		{
-			{"action": map[string]interface{}{"type": "text", "label": "/status"}, "color": "secondary"},
-			{"action": map[string]interface{}{"type": "text", "label": "/clear"}, "color": "negative"},
-		},
-		{
-			{"action": map[string]interface{}{"type": "text", "label": "/abort"}, "color": "negative"},
-			{"action": map[string]interface{}{"type": "text", "label": "/restart"}, "color": "primary"},
-		},
-		{
-			{"action": map[string]interface{}{"type": "text", "label": "/sessions"}, "color": "secondary"},
-			{"action": map[string]interface{}{"type": "text", "label": "/triggers"}, "color": "primary"},
-		},
-		{
-			{"action": map[string]interface{}{"type": "text", "label": "/reboot"}, "color": "negative"},
-		},
-	}
-	const buttonsPerRow = 3
-	for i := 0; i < len(triggers); i += buttonsPerRow {
-		end := i + buttonsPerRow
-		if end > len(triggers) {
-			end = len(triggers)
-		}
-		row := make([]map[string]interface{}, 0, end-i)
-		for _, t := range triggers[i:end] {
-			row = append(row, map[string]interface{}{
-				"action": map[string]interface{}{"type": "text", "label": "/" + t.Name},
-				"color":  "positive",
-			})
-		}
-		rows = append(rows, row)
-	}
+func CreateCommandKeyboard() map[string]interface{} {
 	return map[string]interface{}{
-		"inline":  false,
-		"buttons": rows,
+		"inline": false,
+		"buttons": [][]map[string]interface{}{
+			{
+				{"action": map[string]interface{}{"type": "text", "label": "/status"}, "color": "secondary"},
+				{"action": map[string]interface{}{"type": "text", "label": "/clear"}, "color": "negative"},
+			},
+			{
+				{"action": map[string]interface{}{"type": "text", "label": "/abort"}, "color": "negative"},
+				{"action": map[string]interface{}{"type": "text", "label": "/restart"}, "color": "primary"},
+			},
+			{
+				{"action": map[string]interface{}{"type": "text", "label": "/sessions"}, "color": "secondary"},
+				{"action": map[string]interface{}{"type": "text", "label": "/triggers"}, "color": "primary"},
+			},
+			{
+				{"action": map[string]interface{}{"type": "text", "label": "/reboot"}, "color": "negative"},
+			},
+		},
 	}
 }
 

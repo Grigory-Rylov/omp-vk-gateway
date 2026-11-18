@@ -209,7 +209,7 @@ func main() {
 		startMsg := fmt.Sprintf("🤖 VK Gateway v%s (build %s, oh-my-pi) запущен.\n"+
 			"Рабочая директория: %s\n"+
 			"Напишите /help для списка команд.", Version, buildinfo.HumanReadable(), wd)
-		if _, err := vkClient.SendMessageWithKeyboard(cfg.PeerID, startMsg, vk.CreateCommandKeyboard(cfg.Triggers)); err != nil {
+		if _, err := vkClient.SendMessageWithKeyboard(cfg.PeerID, startMsg, vk.CreateCommandKeyboard()); err != nil {
 			log.WarnLogf("Failed to send startup message: %v", err)
 		}
 	}
