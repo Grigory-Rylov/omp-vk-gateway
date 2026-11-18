@@ -46,7 +46,7 @@ func (b *statusTestBackend) RunAgent(ctx context.Context, agent, task string, pe
 
 func newStatusTestHandler(t *testing.T, backend AgentBackend) *BotHandler {
 	t.Helper()
-	return NewBotHandler(nil, backend, nil, 0, 0, "")
+	return NewBotHandler(nil, backend, nil, 0, 0, "", nil)
 }
 
 func TestStatusGPUBlockShape(t *testing.T) {

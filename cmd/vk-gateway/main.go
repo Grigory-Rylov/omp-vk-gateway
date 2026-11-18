@@ -26,20 +26,21 @@ import (
 
 // config is the gateway configuration (config.json).
 type config struct {
-	TokenVK              string   `json:"token_vk"`
-	TokenVKUser          string   `json:"token_vk_user"`
-	PeerID               int64    `json:"peer_id"`
-	ThinkingPeerID       int64    `json:"thinking_peer_id"`
-	Workdir              string   `json:"workdir"`
-	Model                string   `json:"model"`
-	ThinkingLevel        string   `json:"thinking_level"`
-	ApprovalMode         string   `json:"approval_mode"`
-	Debug                bool     `json:"debug"`
-	LogFile              string   `json:"log_file"`
-	AgentCmd             []string `json:"agent_cmd"`
-	ExtraArgs            []string `json:"extra_args"`
-	AgentNames           []string `json:"agent_names"`
-	SubagentSubscription string   `json:"subagent_subscription"`
+	TokenVK              string       `json:"token_vk"`
+	TokenVKUser          string       `json:"token_vk_user"`
+	PeerID               int64        `json:"peer_id"`
+	ThinkingPeerID       int64        `json:"thinking_peer_id"`
+	Workdir              string       `json:"workdir"`
+	Model                string       `json:"model"`
+	ThinkingLevel        string       `json:"thinking_level"`
+	ApprovalMode         string       `json:"approval_mode"`
+	Debug                bool         `json:"debug"`
+	LogFile              string       `json:"log_file"`
+	AgentCmd             []string     `json:"agent_cmd"`
+	ExtraArgs            []string     `json:"extra_args"`
+	AgentNames           []string     `json:"agent_names"`
+	SubagentSubscription string       `json:"subagent_subscription"`
+	Triggers             []vk.Trigger `json:"triggers"`
 }
 
 // Version is the release label; the exact build time is stamped by
@@ -133,7 +134,7 @@ func main() {
 	backend.SetStateDir(filepath.Join(workdir, "debug"))
 
 	handler := vk.NewBotHandler(vkClient, backend, log,
-		cfg.PeerID, cfg.ThinkingPeerID, workdir)
+		cfg.PeerID, cfg.ThinkingPeerID, workdir, cfg.Triggers)
 	handler.SetAttachmentsDir(filepath.Join(workdir, "attachments"))
 	if len(cfg.AgentNames) > 0 {
 		handler.SetAgentNames(cfg.AgentNames)
@@ -208,7 +209,7 @@ func main() {
 		startMsg := fmt.Sprintf("🤖 VK Gateway v%s (build %s, oh-my-pi) запущен.\n"+
 			"Рабочая директория: %s\n"+
 			"Напишите /help для списка команд.", Version, buildinfo.HumanReadable(), wd)
-		if _, err := vkClient.SendMessageWithKeyboard(cfg.PeerID, startMsg, vk.CreateCommandKeyboard()); err != nil {
+		if _, err := vkClient.SendMessageWithKeyboard(cfg.PeerID, startMsg, vk.CreateCommandKeyboard(cfg.Triggers)); err != nil {
 			log.WarnLogf("Failed to send startup message: %v", err)
 		}
 	}

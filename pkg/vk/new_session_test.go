@@ -58,7 +58,7 @@ func (b *resetProbeBackend) RunAgent(ctx context.Context, agent, task string, pe
 // the role of the gateway's configured workdir.
 func newProbeHandler(t *testing.T, be *resetProbeBackend, defaultWD string) *BotHandler {
 	t.Helper()
-	return NewBotHandler(nil, be, nil, 1, 2, defaultWD)
+	return NewBotHandler(nil, be, nil, 1, 2, defaultWD, nil)
 }
 
 func assertSingleReset(t *testing.T, be *resetProbeBackend, want string) {

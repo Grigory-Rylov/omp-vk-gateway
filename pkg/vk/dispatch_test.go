@@ -49,6 +49,9 @@ func (namedSessionsStub) DeleteSession(ctx context.Context, peerID int64, alias 
 	return nil
 }
 func (namedSessionsStub) ListSessions(peerID int64) (string, error) { return "", nil }
+func (namedSessionsStub) ListSessionAliases(peerID int64) ([]string, string, error) {
+	return nil, "", nil
+}
 
 // recordingBackend is an AgentBackend that records run_agent launches.
 type recordingBackend struct {
@@ -94,7 +97,7 @@ func (b *recordingBackend) RunAgent(ctx context.Context, agent, task string, pee
 
 func TestProcessMessageRunAgentRouting(t *testing.T) {
 	backend := &recordingBackend{}
-	handler := NewBotHandler(nil, backend, nil, 0, 0, "")
+	handler := NewBotHandler(nil, backend, nil, 0, 0, "", nil)
 	handler.SetAgentNames([]string{"lead", "developer", "reviewer", "qa"})
 
 	reply := handler.ProcessMessage("@developer fix the build", 42)

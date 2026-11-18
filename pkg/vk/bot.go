@@ -101,7 +101,7 @@ func NewBotClient(token string) *BotClient {
 	c.httpClient = &http.Client{
 		Timeout: 30 * time.Second,
 		Transport: &http.Transport{
-			DialContext: c.dialViaDNSFallback,
+			DialContext:           c.dialViaDNSFallback,
 			TLSHandshakeTimeout:   10 * time.Second,
 			ResponseHeaderTimeout: 30 * time.Second,
 			ExpectContinueTimeout: 1 * time.Second,
@@ -865,27 +865,42 @@ func CreateKeyboard(buttons [][]map[string]interface{}) map[string]interface{} {
 	}
 }
 
-func CreateCommandKeyboard() map[string]interface{} {
-	return map[string]interface{}{
-		"inline": false,
-		"buttons": [][]map[string]interface{}{
-			{
-				{"action": map[string]interface{}{"type": "text", "label": "/status"}, "color": "secondary"},
-				{"action": map[string]interface{}{"type": "text", "label": "/clear"}, "color": "negative"},
-			},
-			{
-				{"action": map[string]interface{}{"type": "text", "label": "/abort"}, "color": "negative"},
-				{"action": map[string]interface{}{"type": "text", "label": "/restart"}, "color": "primary"},
-			},
-			{
-				{"action": map[string]interface{}{"type": "text", "label": "/3gpu"}, "color": "positive"},
-				{"action": map[string]interface{}{"type": "text", "label": "/2gpu"}, "color": "secondary"},
-				{"action": map[string]interface{}{"type": "text", "label": "/gpu-switcher"}, "color": "primary"},
-			},
-			{
-				{"action": map[string]interface{}{"type": "text", "label": "/reboot"}, "color": "negative"},
-			},
+func CreateCommandKeyboard(triggers []Trigger) map[string]interface{} {
+	rows := [][]map[string]interface{}{
+		{
+			{"action": map[string]interface{}{"type": "text", "label": "/status"}, "color": "secondary"},
+			{"action": map[string]interface{}{"type": "text", "label": "/clear"}, "color": "negative"},
 		},
+		{
+			{"action": map[string]interface{}{"type": "text", "label": "/abort"}, "color": "negative"},
+			{"action": map[string]interface{}{"type": "text", "label": "/restart"}, "color": "primary"},
+		},
+		{
+			{"action": map[string]interface{}{"type": "text", "label": "/sessions"}, "color": "secondary"},
+			{"action": map[string]interface{}{"type": "text", "label": "/triggers"}, "color": "primary"},
+		},
+		{
+			{"action": map[string]interface{}{"type": "text", "label": "/reboot"}, "color": "negative"},
+		},
+	}
+	const buttonsPerRow = 3
+	for i := 0; i < len(triggers); i += buttonsPerRow {
+		end := i + buttonsPerRow
+		if end > len(triggers) {
+			end = len(triggers)
+		}
+		row := make([]map[string]interface{}, 0, end-i)
+		for _, t := range triggers[i:end] {
+			row = append(row, map[string]interface{}{
+				"action": map[string]interface{}{"type": "text", "label": "/" + t.Name},
+				"color":  "positive",
+			})
+		}
+		rows = append(rows, row)
+	}
+	return map[string]interface{}{
+		"inline":  false,
+		"buttons": rows,
 	}
 }
 
@@ -965,32 +980,6 @@ func CreateSessionsKeyboard(aliases []string, active string) map[string]interfac
 			})
 		}
 		rows = append(rows, row)
-	}
-	return map[string]interface{}{
-		"inline":  true,
-		"buttons": rows,
-	}
-}
-
-// CreateGPUSwitcherKeyboard builds an inline keyboard of gpu-switcher mode
-// buttons; the handler maps each to /gpu-switcher <mode>.
-func CreateGPUSwitcherKeyboard() map[string]interface{} {
-	var rows [][]map[string]interface{}
-	for _, m := range gpuSwitcherModes {
-		payloadJSON, _ := json.Marshal(map[string]string{
-			"command": "gpu_switch",
-			"mode":    m.mode,
-		})
-		rows = append(rows, []map[string]interface{}{
-			{
-				"action": map[string]interface{}{
-					"type":    "callback",
-					"label":   "/" + m.mode,
-					"payload": string(payloadJSON),
-				},
-				"color": "secondary",
-			},
-		})
 	}
 	return map[string]interface{}{
 		"inline":  true,
