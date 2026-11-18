@@ -877,6 +877,14 @@ func CreateCommandKeyboard() map[string]interface{} {
 				{"action": map[string]interface{}{"type": "text", "label": "/abort"}, "color": "negative"},
 				{"action": map[string]interface{}{"type": "text", "label": "/restart"}, "color": "primary"},
 			},
+			{
+				{"action": map[string]interface{}{"type": "text", "label": "/3gpu"}, "color": "positive"},
+				{"action": map[string]interface{}{"type": "text", "label": "/2gpu"}, "color": "secondary"},
+				{"action": map[string]interface{}{"type": "text", "label": "/gpu-switcher"}, "color": "primary"},
+			},
+			{
+				{"action": map[string]interface{}{"type": "text", "label": "/reboot"}, "color": "negative"},
+			},
 		},
 	}
 }
@@ -912,6 +920,77 @@ func CreateModelsKeyboard(models []string, currentRef string) map[string]interfa
 			})
 		}
 		rows = append(rows, row)
+	}
+	return map[string]interface{}{
+		"inline":  true,
+		"buttons": rows,
+	}
+}
+
+// CreateSessionsKeyboard builds an inline keyboard of session buttons. Each
+// button carries the session alias in its callback payload; the handler maps
+// it to /switch <alias> (the default session switches as "default"). The
+// active session is marked ▶ and highlighted.
+func CreateSessionsKeyboard(aliases []string, active string) map[string]interface{} {
+	const buttonsPerRow = 2
+	var rows [][]map[string]interface{}
+	for i := 0; i < len(aliases); i += buttonsPerRow {
+		end := i + buttonsPerRow
+		if end > len(aliases) {
+			end = len(aliases)
+		}
+		row := make([]map[string]interface{}, 0, end-i)
+		for _, alias := range aliases[i:end] {
+			name := alias
+			if name == "" {
+				name = "default"
+			}
+			label := truncateText(name, 30, "…")
+			color := "secondary"
+			if alias == active {
+				color = "positive"
+				label = "▶ " + label
+			}
+			payloadJSON, _ := json.Marshal(map[string]string{
+				"command": "session_switch",
+				"alias":   name,
+			})
+			row = append(row, map[string]interface{}{
+				"action": map[string]interface{}{
+					"type":    "callback",
+					"label":   label,
+					"payload": string(payloadJSON),
+				},
+				"color": color,
+			})
+		}
+		rows = append(rows, row)
+	}
+	return map[string]interface{}{
+		"inline":  true,
+		"buttons": rows,
+	}
+}
+
+// CreateGPUSwitcherKeyboard builds an inline keyboard of gpu-switcher mode
+// buttons; the handler maps each to /gpu-switcher <mode>.
+func CreateGPUSwitcherKeyboard() map[string]interface{} {
+	var rows [][]map[string]interface{}
+	for _, m := range gpuSwitcherModes {
+		payloadJSON, _ := json.Marshal(map[string]string{
+			"command": "gpu_switch",
+			"mode":    m.mode,
+		})
+		rows = append(rows, []map[string]interface{}{
+			{
+				"action": map[string]interface{}{
+					"type":    "callback",
+					"label":   "/" + m.mode,
+					"payload": string(payloadJSON),
+				},
+				"color": "secondary",
+			},
+		})
 	}
 	return map[string]interface{}{
 		"inline":  true,

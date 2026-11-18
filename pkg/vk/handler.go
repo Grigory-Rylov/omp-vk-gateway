@@ -5,7 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -69,6 +72,9 @@ type AgentBackend interface {
 	// ListSessions returns a human-readable list of the peer's sessions,
 	// the active one marked with ▶.
 	ListSessions(peerID int64) (string, error)
+	// ListSessionAliases returns the peer's session aliases ("" = the
+	// default session), most recently used first, and the active alias.
+	ListSessionAliases(peerID int64) (aliases []string, active string, err error)
 	// Status returns a human-readable multi-line status block.
 	Status(ctx context.Context, peerID int64) (string, error)
 	// Models lists available models and the current "provider/id" reference.
@@ -408,7 +414,7 @@ func (h *BotHandler) handleCommand(input string, peerID int64) string {
 			"/new <имя> [путь] — Создать новую именованную сессию (путь — рабочая директория)\n" +
 			"/switch <имя> (/s) — Переключиться на сессию; default — обычная сессия\n" +
 			"/save <имя> — Сохранить текущую сессию под именем <имя>\n" +
-			"/sessions — Список сессий (▶ — активная)\n" +
+			"/sessions — Список сессий; меньше 7 — кнопки переключения (▶ — активная)\n" +
 			"/del <имя> (/delete) — Удалить сессию\n" +
 			"/status — Статус агента: модель, сессия, контекст, GPU (если есть nvidia-smi)\n" +
 			"/log — Отправить файлы из папки debug/\n" +
@@ -416,7 +422,11 @@ func (h *BotHandler) handleCommand(input string, peerID int64) string {
 			"/r [provider/model] — Переключить текущую модель\n" +
 			"/abort — Остановить текущий ответ\n" +
 			"/restart — Перезапустить агент-процесс(ы) oh-my-pi\n" +
-			"/update — git pull + пересборка + перезапуск (нужен restarter)"
+			"/update — git pull + пересборка + перезапуск (нужен restarter)\n" +
+			"/reboot — Перезагрузить ПК\n" +
+			"/3gpu — Запустить maya на 3 GPU (0,1,2), автозагрузка + останавливает maya2gpu\n" +
+			"/2gpu — Запустить maya на 2 GPU (1,2), автозагрузка + останавливает maya3gpu\n" +
+			"/gpu-switcher [режим] — Статус/переключение gpu-switcher (comfyui, ninfer, gemma4, tts, tts-comfyui, none)"
 
 	case "/log", "/logs":
 		return h.handleLogCommand(peerID)
@@ -439,6 +449,15 @@ func (h *BotHandler) handleCommand(input string, peerID int64) string {
 
 	case "/update":
 		return h.handleUpdate()
+
+	case "/reboot":
+		return h.handleReboot(peerID)
+
+	case "/3gpu", "/2gpu":
+		return h.handleMayaGPUSwitch(cmd, peerID)
+
+	case "/gpu-switcher":
+		return h.handleGPUSwitcher(input, peerID)
 
 	default:
 		return ""
@@ -648,8 +667,19 @@ func (h *BotHandler) handleDeleteSession(input string, peerID int64) string {
 	return reply
 }
 
-// handleSessions implements /sessions: lists the peer's saved sessions.
+// sessionsKeyboardLimit is the largest session count offered as an inline
+// switch keyboard; larger lists go out as a plain text message.
+const sessionsKeyboardLimit = 7
+
+// handleSessions implements /sessions: a small session list is offered as an
+// inline keyboard (a button switches to that session); from
+// sessionsKeyboardLimit sessions up it is sent as the plain text listing.
 func (h *BotHandler) handleSessions(peerID int64) string {
+	aliases, active, err := h.backend.ListSessionAliases(peerID)
+	if err == nil && len(aliases) > 0 && len(aliases) < sessionsKeyboardLimit {
+		h.setPendingKeyboard(peerID, CreateSessionsKeyboard(aliases, active))
+		return "Сессии (нажмите кнопку, чтобы переключиться):"
+	}
 	list, err := h.backend.ListSessions(peerID)
 	if err != nil {
 		if h.log != nil {
@@ -765,6 +795,223 @@ func (h *BotHandler) handleUpdate() string {
 	return "Обновление: git pull + пересборка + перезапуск (обработает vk-gateway-restarter)"
 }
 
+const mayaAPIModelsURL = "http://127.0.0.1:8082/v1/models"
+const gpuSwitcherURL = "http://127.0.0.1:8111"
+
+var gpuSwitcherModes = []struct {
+	mode string
+	desc string
+}{
+	{"comfyui", "ComfyUI - image generation (port 8188)"},
+	{"ninfer", "NInfer - LLM inference, OpenAI API (port 8085)"},
+	{"gemma4", "Gemma 4 12B - LLM inference (port 8085)"},
+	{"tts", "Whisper STT + Qwen3-TTS clone"},
+	{"tts-comfyui", "Whisper STT + TTS + ComfyUI"},
+	{"none", "idle (no stack running)"},
+}
+
+func (h *BotHandler) systemctl(args ...string) (string, error) {
+	out, err := exec.Command("sudo", append([]string{"-n", "systemctl"}, args...)...).CombinedOutput()
+	return string(out), err
+}
+
+func (h *BotHandler) handleReboot(peerID int64) string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return fmt.Sprintf("❌ reboot: %v", err)
+	}
+	script := filepath.Join(home, "reboot-pc.sh")
+	if _, err := os.Stat(script); err != nil {
+		return fmt.Sprintf("❌ reboot script не найден: %s", script)
+	}
+	go func() {
+		out, err := exec.Command("sh", "-c", script).CombinedOutput()
+		if err != nil {
+			text := fmt.Sprintf("❌ reboot failed: %v\n%s", err, string(out))
+			h.vkClient.SendMessageWithKeyboard(peerID, truncateText(text, 2000, "\n…"), nil)
+		}
+	}()
+	return "reboot pc..."
+}
+
+func (h *BotHandler) handleMayaGPUSwitch(cmd string, peerID int64) string {
+	target, other, gpuText := "maya3gpu.service", "maya2gpu.service", "3 GPU (0,1,2)"
+	if cmd == "/2gpu" {
+		target, other, gpuText = "maya2gpu.service", "maya3gpu.service", "2 GPU (1,2)"
+	}
+	if out, err := h.systemctl("status", target); err == nil && strings.Contains(out, "active (running)") {
+		return fmt.Sprintf("maya уже работает на %s.", gpuText)
+	}
+	go h.mayaSwitch(peerID, target, other, gpuText)
+	return fmt.Sprintf("Запускаю maya на %s... ответ пришлёт после загрузки модели.", gpuText)
+}
+
+func (h *BotHandler) mayaSwitch(peerID int64, target, other, gpuText string) {
+	for _, unit := range []string{other, "strata.service"} {
+		if _, err := h.systemctl("disable", unit); err != nil {
+			h.reportMayaFailure(peerID, target, gpuText, fmt.Sprintf("systemctl disable %s: %v", unit, err))
+			return
+		}
+	}
+	if _, err := h.systemctl("enable", target); err != nil {
+		h.reportMayaFailure(peerID, target, gpuText, fmt.Sprintf("systemctl enable %s: %v", target, err))
+		return
+	}
+	if _, err := h.systemctl("start", target); err != nil {
+		h.reportMayaFailure(peerID, target, gpuText, fmt.Sprintf("systemctl start %s: %v", target, err))
+		return
+	}
+	waitMayaPortDown(3 * time.Minute)
+	if !waitMayaLoaded(15 * time.Minute) {
+		h.reportMayaFailure(peerID, target, gpuText, "таймаут ожидания загрузки (15 мин)")
+		return
+	}
+	if _, err := h.vkClient.SendMessageWithKeyboard(peerID, fmt.Sprintf("✅ maya загружена на %s.", gpuText), nil); err != nil && h.log != nil {
+		h.log.WarnLogf("maya switch reply: %v", err)
+	}
+}
+
+func (h *BotHandler) reportMayaFailure(peerID int64, target, gpuText, reason string) {
+	if out, err := h.systemctl("status", target); err == nil {
+		reason += "\n\n" + out
+	}
+	text := fmt.Sprintf("❌ maya на %s не поднялась: %s", gpuText, truncateText(reason, 2500, "\n…"))
+	if _, err := h.vkClient.SendMessageWithKeyboard(peerID, text, nil); err != nil && h.log != nil {
+		h.log.WarnLogf("maya failure reply: %v", err)
+	}
+}
+
+func mayaLoaded() bool {
+	client := &http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Get(mayaAPIModelsURL)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return false
+	}
+	var parsed struct {
+		Data []struct {
+			Status struct {
+				Value string `json:"value"`
+			} `json:"status"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return false
+	}
+	return len(parsed.Data) > 0 && parsed.Data[0].Status.Value == "loaded"
+}
+
+func waitMayaPortDown(timeout time.Duration) {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) && mayaLoaded() {
+		time.Sleep(2 * time.Second)
+	}
+}
+
+func waitMayaLoaded(timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if mayaLoaded() {
+			return true
+		}
+		time.Sleep(5 * time.Second)
+	}
+	return false
+}
+
+func (h *BotHandler) handleGPUSwitcher(input string, peerID int64) string {
+	parts := strings.Fields(input)
+	if len(parts) < 2 {
+		return h.gpuSwitcherStatus(peerID)
+	}
+	for _, m := range gpuSwitcherModes {
+		if m.mode == parts[1] {
+			go h.gpuSwitch(peerID, m.mode, m.desc)
+			return fmt.Sprintf("Переключаю gpu-switcher на %s... ответ после подъёма.", m.mode)
+		}
+	}
+	known := make([]string, 0, len(gpuSwitcherModes))
+	for _, m := range gpuSwitcherModes {
+		known = append(known, m.mode)
+	}
+	return fmt.Sprintf("❌ Неизвестный режим: %s. Доступные: %s", parts[1], strings.Join(known, ", "))
+}
+
+func (h *BotHandler) gpuSwitcherStatus(peerID int64) string {
+	st, err := httpGetJSON(gpuSwitcherURL + "/status")
+	if err != nil {
+		return fmt.Sprintf("❌ gpu-switcher не отвечает: %v", err)
+	}
+	lines := []string{fmt.Sprintf("gpu-switcher: %s (%s)", st.Mode, st.Phase)}
+	lines = append(lines, "Режимы (нажмите кнопку или /gpu-switcher <имя>):")
+	for _, m := range gpuSwitcherModes {
+		lines = append(lines, fmt.Sprintf("%s — %s", m.mode, m.desc))
+	}
+	h.setPendingKeyboard(peerID, CreateGPUSwitcherKeyboard())
+	return strings.Join(lines, "\n")
+}
+
+func (h *BotHandler) gpuSwitch(peerID int64, mode, desc string) {
+	client := &http.Client{Timeout: 5 * time.Second}
+	resp, err := client.Get(gpuSwitcherURL + "/" + mode)
+	if err != nil {
+		h.sendGPUSwitchReply(peerID, fmt.Sprintf("❌ gpu-switcher %s: %v", mode, err))
+		return
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	var sw struct {
+		Accepted bool `json:"accepted"`
+	}
+	if err := json.Unmarshal(body, &sw); err != nil || !sw.Accepted {
+		h.sendGPUSwitchReply(peerID, fmt.Sprintf("❌ gpu-switcher не принял %s: %s", mode, string(body)))
+		return
+	}
+	deadline := time.Now().Add(6 * time.Minute)
+	for time.Now().Before(deadline) {
+		status, err := httpGetJSON(gpuSwitcherURL + "/status")
+		if err == nil {
+			if status.Mode == mode && (status.Phase == "running" || status.Phase == "stopped") {
+				h.sendGPUSwitchReply(peerID, fmt.Sprintf("✅ gpu-switcher: %s (%s) поднят.", mode, desc))
+				return
+			}
+		}
+		time.Sleep(5 * time.Second)
+	}
+	h.sendGPUSwitchReply(peerID, fmt.Sprintf("❌ gpu-switcher: %s не поднялся за 6 минут.", mode))
+}
+
+func (h *BotHandler) sendGPUSwitchReply(peerID int64, text string) {
+	if _, err := h.vkClient.SendMessageWithKeyboard(peerID, truncateText(text, 2000, "\n…"), nil); err != nil && h.log != nil {
+		h.log.WarnLogf("gpu-switcher reply: %v", err)
+	}
+}
+
+type gpuSwitcherStatus struct {
+	Mode  string `json:"mode"`
+	Phase string `json:"phase"`
+}
+
+func httpGetJSON(url string) (gpuSwitcherStatus, error) {
+	client := &http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Get(url)
+	if err != nil {
+		return gpuSwitcherStatus{}, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return gpuSwitcherStatus{}, err
+	}
+	var st gpuSwitcherStatus
+	err = json.Unmarshal(body, &st)
+	return st, err
+}
+
 func (h *BotHandler) setPendingKeyboard(peerID int64, kb map[string]interface{}) {
 	h.pendingKeyboardMu.Lock()
 	h.pendingKeyboards[peerID] = kb
@@ -783,13 +1030,20 @@ func (h *BotHandler) payloadToCommand(payloadJSON string) string {
 	var payload struct {
 		Command string `json:"command"`
 		Ref     string `json:"ref"`
+		Alias   string `json:"alias"`
+		Mode    string `json:"mode"`
 	}
 	if err := json.Unmarshal([]byte(payloadJSON), &payload); err != nil {
 		return ""
 	}
+
 	switch payload.Command {
 	case "model_switch":
 		return fmt.Sprintf("/r %s", payload.Ref)
+	case "session_switch":
+		return fmt.Sprintf("/switch %s", payload.Alias)
+	case "gpu_switch":
+		return fmt.Sprintf("/gpu-switcher %s", payload.Mode)
 	default:
 		return ""
 	}
