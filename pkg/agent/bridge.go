@@ -800,21 +800,11 @@ func (b *Bridge) Status(ctx context.Context, peerID int64) (string, error) {
 	s.mu.Unlock()
 
 	var sb strings.Builder
-	sb.WriteString("AI Agent (oh-my-pi) ")
-	if s.procAlive() {
-		sb.WriteString("активен")
-	} else {
-		sb.WriteString("не запущен")
-	}
-	sb.WriteString("\nPeer ID: ")
-	sb.WriteString(fmt.Sprintf("%d", peerID))
 	if wd != "" {
-		sb.WriteString("\nРабочая директория: " + wd)
+		sb.WriteString("Рабочая директория: " + wd)
 	}
 	if active {
 		sb.WriteString("\nСостояние: выполняется запрос")
-	} else {
-		sb.WriteString("\nСостояние: готов к работе")
 	}
 
 	if proc != nil && !proc.done() && proc.ready() {
@@ -853,7 +843,7 @@ func (b *Bridge) Status(ctx context.Context, peerID int64) (string, error) {
 			s.debugf("session token stats %q: %v", sessionFile, err)
 		}
 	}
-	return sb.String(), nil
+	return strings.TrimPrefix(sb.String(), "\n"), nil
 }
 
 // Models lists the peer's available models and the current "provider/id".

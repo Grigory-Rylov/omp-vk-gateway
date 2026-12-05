@@ -90,7 +90,7 @@ func TestStatusGPUHiddenWithoutNvidiaSMI(t *testing.T) {
 
 func TestStatusAppendsGPUBlockLast(t *testing.T) {
 	backend := &statusTestBackend{
-		status: "AI Agent (oh-my-pi) активен\nPeer ID: 12345\nСостояние: готов к работе",
+		status: "Рабочая директория: /workspace",
 	}
 	handler := newStatusTestHandler(t, backend)
 
