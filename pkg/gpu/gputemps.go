@@ -12,7 +12,11 @@ import (
 
 const gputempsTimeout = 3 * time.Second
 
-var gputempsPath = "~/projects/cpp/gpu-mem-temp/gputemps"
+// gputempsPath optionally names the gputemps helper used to read junction
+// and VRAM temperatures. It is deployment config, not a project constant:
+// set GPUTEMPS_PATH in the gateway environment (absolute or ~-prefixed).
+// Empty disables the extra readings; nvidia-smi remains the base source.
+var gputempsPath = os.Getenv("GPUTEMPS_PATH")
 
 type extraTemps struct {
 	Junction int `json:"junction"`
@@ -29,7 +33,7 @@ type gputempsPayload struct {
 }
 
 func mergeGputemps(info *NvidiaInfo) {
-	if info == nil || info.GPUCount() == 0 {
+	if info == nil || info.GPUCount() == 0 || gputempsPath == "" {
 		return
 	}
 	path, err := expandHome(gputempsPath)

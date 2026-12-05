@@ -371,14 +371,20 @@ func (b *Bridge) DeleteSession(ctx context.Context, peerID int64, alias string) 
 	return nil
 }
 
-// ListSessions renders the peer's saved sessions (the default one plus all
-// named ones), most recently used first, marking the peer's active session
-// with a leading ▶. Legacy numeric-named leftovers are not listed (they
-// were, or should have been, migrated to the default file).
-func (b *Bridge) ListSessions(peerID int64) (string, error) {
+// sessionEntry is one scanned session state file.
+type sessionEntry struct {
+	alias   string
+	st      peerState
+	lastUse time.Time
+}
+
+// scanSessions collects the peer's session state files (the default one
+// plus named ones, legacy numeric leftovers excluded), most recently used
+// first, together with the peer's active alias ("" = the default session).
+func (b *Bridge) scanSessions(peerID int64) ([]sessionEntry, string, error) {
 	dir, err := b.stateDirOrErr()
 	if err != nil {
-		return "Сессий нет. /new <имя> [путь] — создать.", nil
+		return nil, "", nil
 	}
 	b.migrateLegacyState(peerID)
 	active, hasPointer := readActivePointer(activePointerFile(dir, peerID))
@@ -387,12 +393,7 @@ func (b *Bridge) ListSessions(peerID int64) (string, error) {
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return "", err
-	}
-	type sessionEntry struct {
-		alias   string
-		st      peerState
-		lastUse time.Time
+		return nil, "", err
 	}
 	var items []sessionEntry
 	add := func(alias, file string) {
@@ -421,10 +422,22 @@ func (b *Bridge) ListSessions(peerID int64) (string, error) {
 		}
 		add(raw, name)
 	}
+	sort.SliceStable(items, func(i, j int) bool { return items[i].lastUse.After(items[j].lastUse) })
+	return items, active, nil
+}
+
+// ListSessions renders the peer's saved sessions (the default one plus all
+// named ones), most recently used first, marking the peer's active session
+// with a leading ▶. Legacy numeric-named leftovers are not listed (they
+// were, or should have been, migrated to the default file).
+func (b *Bridge) ListSessions(peerID int64) (string, error) {
+	items, active, err := b.scanSessions(peerID)
+	if err != nil {
+		return "", err
+	}
 	if len(items) == 0 {
 		return "Сессий нет. /new <имя> [путь] — создать.", nil
 	}
-	sort.SliceStable(items, func(i, j int) bool { return items[i].lastUse.After(items[j].lastUse) })
 	lines := make([]string, 0, len(items))
 	for _, it := range items {
 		marker := "  "
@@ -438,6 +451,22 @@ func (b *Bridge) ListSessions(peerID int64) (string, error) {
 		lines = append(lines, fmt.Sprintf("%s%s — %s (last used %s)", marker, sessionLabel(it.alias), wd, formatLastUsed(it.st.LastUsed)))
 	}
 	return strings.Join(lines, "\n"), nil
+}
+
+// ListSessionAliases returns the peer's session aliases ("" = the default
+// session), most recently used first, and the peer's active alias ("" = the
+// default session). It is the structured form of ListSessions used to build
+// the /sessions switch keyboard.
+func (b *Bridge) ListSessionAliases(peerID int64) (aliases []string, active string, err error) {
+	items, active, err := b.scanSessions(peerID)
+	if err != nil {
+		return nil, "", err
+	}
+	aliases = make([]string, 0, len(items))
+	for _, it := range items {
+		aliases = append(aliases, it.alias)
+	}
+	return aliases, active, nil
 }
 
 // formatLastUsed renders a persisted RFC3339 UTC timestamp in local time

@@ -148,6 +148,7 @@ type BotHandler struct {
 	generations   map[int64]uint64
 
 	triggers          []Trigger
+	runningTriggers   sync.Map
 	restartSignalFile string
 }
 

@@ -100,7 +100,7 @@ func TestExpandHome(t *testing.T) {
 		path string
 		want string
 	}{
-		{"tilde path", "~/projects/cpp/gpu-mem-temp/gputemps", home + "/projects/cpp/gpu-mem-temp/gputemps"},
+		{"tilde path", "~/tools/gputemps", home + "/tools/gputemps"},
 		{"tilde only", "~", home},
 		{"absolute path", "/usr/bin/nvidia-smi", "/usr/bin/nvidia-smi"},
 		{"relative path", "tools/gputemps", "tools/gputemps"},
@@ -139,7 +139,24 @@ func TestMergeGputempsSurvivesMissingBinary(t *testing.T) {
 	}
 }
 
+func TestMergeGputempsDisabledWithoutConfiguredPath(t *testing.T) {
+	original := gputempsPath
+	defer func() { gputempsPath = original }()
+
+	gputempsPath = ""
+	info := &NvidiaInfo{GPUs: []GPUInfo{{ID: 0, Name: "NVIDIA GeForce RTX 3090", PerfState: "P0"}}}
+
+	mergeGputemps(info)
+
+	if info.GPUs[0].JunctionTemp != 0 || info.GPUs[0].VRAMTemp != 0 {
+		t.Errorf("expected untouched temps, got %d/%d", info.GPUs[0].JunctionTemp, info.GPUs[0].VRAMTemp)
+	}
+}
+
 func TestMergeGputempsWithRealTool(t *testing.T) {
+	if gputempsPath == "" {
+		t.Skip("GPUTEMPS_PATH is not set")
+	}
 	expanded, err := expandHome(gputempsPath)
 	if err != nil {
 		t.Fatalf("expandHome(%q) returned error: %v", gputempsPath, err)

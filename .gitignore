@@ -1,5 +1,6 @@
 # configs with tokens
 config.json
+config.json.bak*
 ref-config.json
 
 # logs
@@ -13,3 +14,4 @@ attachments/
 # build artifacts (build.sh)
 /omp-agent
 /omp-agent-restarter
+/vk-gateway

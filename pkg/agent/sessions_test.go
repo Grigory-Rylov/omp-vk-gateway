@@ -249,6 +249,31 @@ func TestListSessionsEmpty(t *testing.T) {
 	}
 }
 
+// TestListSessionAliasesSortedWithActive checks the structured listing the
+// /sessions keyboard is built from: newest first, legacy numeric leftovers
+// excluded, the active alias returned raw ("" = the default session).
+func TestListSessionAliasesSortedWithActive(t *testing.T) {
+	b := &Bridge{peers: map[int64]*peerSession{}}
+	dir := t.TempDir()
+	b.SetStateDir(dir)
+
+	writeStateFile(t, filepath.Join(dir, "agent-state.json"), peerState{Workdir: "/w/def", LastUsed: "2026-10-01T10:00:00Z"})
+	writeStateFile(t, filepath.Join(dir, "agent-state-old.json"), peerState{Alias: "old", Workdir: "/w/old", LastUsed: "2026-10-02T10:00:00Z"})
+	writeStateFile(t, filepath.Join(dir, "agent-state-23.json"), peerState{Workdir: "/w/legacy"})
+	writePointer(t, dir, 23, "old")
+
+	aliases, active, err := b.ListSessionAliases(23)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if active != "old" {
+		t.Fatalf("active = %q, want old", active)
+	}
+	if len(aliases) != 2 || aliases[0] != "old" || aliases[1] != "" {
+		t.Fatalf("aliases = %q, want [old, \"\"] (legacy excluded, default last)", aliases)
+	}
+}
+
 // TestAliasValidation checks the alias gate on every named-session entry
 // point, and that a valid alias saves the current session under the alias
 // file + pointer.
