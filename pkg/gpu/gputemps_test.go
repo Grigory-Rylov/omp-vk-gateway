@@ -127,9 +127,9 @@ func TestRunGputempsMissingBinary(t *testing.T) {
 
 func TestMergeGputempsSurvivesMissingBinary(t *testing.T) {
 	original := gputempsPath
-	defer func() { gputempsPath = original }()
+	defer SetGputempsPath(original)
 
-	gputempsPath = "/nonexistent/path/gputemps"
+	SetGputempsPath("/nonexistent/path/gputemps")
 	info := &NvidiaInfo{GPUs: []GPUInfo{{ID: 0, Name: "NVIDIA GeForce RTX 3090", PerfState: "P0"}}}
 
 	mergeGputemps(info)
@@ -139,11 +139,25 @@ func TestMergeGputempsSurvivesMissingBinary(t *testing.T) {
 	}
 }
 
+func TestSetGputempsPath(t *testing.T) {
+	original := gputempsPath
+	defer SetGputempsPath(original)
+
+	SetGputempsPath("~/tools/gputemps")
+	if gputempsPath != "~/tools/gputemps" {
+		t.Fatalf("gputempsPath = %q, want configured value", gputempsPath)
+	}
+	SetGputempsPath("")
+	if gputempsPath != "" {
+		t.Fatalf("gputempsPath = %q, want empty (disabled)", gputempsPath)
+	}
+}
+
 func TestMergeGputempsDisabledWithoutConfiguredPath(t *testing.T) {
 	original := gputempsPath
-	defer func() { gputempsPath = original }()
+	defer SetGputempsPath(original)
 
-	gputempsPath = ""
+	SetGputempsPath("")
 	info := &NvidiaInfo{GPUs: []GPUInfo{{ID: 0, Name: "NVIDIA GeForce RTX 3090", PerfState: "P0"}}}
 
 	mergeGputemps(info)
@@ -155,7 +169,7 @@ func TestMergeGputempsDisabledWithoutConfiguredPath(t *testing.T) {
 
 func TestMergeGputempsWithRealTool(t *testing.T) {
 	if gputempsPath == "" {
-		t.Skip("GPUTEMPS_PATH is not set")
+		t.Skip("gputemps_path is not configured")
 	}
 	expanded, err := expandHome(gputempsPath)
 	if err != nil {

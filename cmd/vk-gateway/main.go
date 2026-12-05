@@ -20,6 +20,7 @@ import (
 
 	"omp-vk-gateway/pkg/agent"
 	"omp-vk-gateway/pkg/buildinfo"
+	"omp-vk-gateway/pkg/gpu"
 	"omp-vk-gateway/pkg/logger"
 	"omp-vk-gateway/pkg/vk"
 )
@@ -36,6 +37,7 @@ type config struct {
 	ApprovalMode         string       `json:"approval_mode"`
 	Debug                bool         `json:"debug"`
 	LogFile              string       `json:"log_file"`
+	GputempsPath         string       `json:"gputemps_path"`
 	AgentCmd             []string     `json:"agent_cmd"`
 	ExtraArgs            []string     `json:"extra_args"`
 	AgentNames           []string     `json:"agent_names"`
@@ -86,6 +88,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "Error: config.json must set token_vk")
 		os.Exit(1)
 	}
+	gpu.SetGputempsPath(cfg.GputempsPath)
 
 	debug := cfg.Debug || *debugFlag
 	logFile := cfg.LogFile

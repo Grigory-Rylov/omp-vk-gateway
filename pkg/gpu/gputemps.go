@@ -13,10 +13,16 @@ import (
 const gputempsTimeout = 3 * time.Second
 
 // gputempsPath optionally names the gputemps helper used to read junction
-// and VRAM temperatures. It is deployment config, not a project constant:
-// set GPUTEMPS_PATH in the gateway environment (absolute or ~-prefixed).
-// Empty disables the extra readings; nvidia-smi remains the base source.
-var gputempsPath = os.Getenv("GPUTEMPS_PATH")
+// and VRAM temperatures. It comes from the gateway's gputemps_path config
+// field (absolute or ~-prefixed); empty disables the extra readings and
+// nvidia-smi remains the base source.
+var gputempsPath string
+
+// SetGputempsPath configures the optional gputemps helper. Called once at
+// gateway startup from config.json; no environment variables are involved.
+func SetGputempsPath(path string) {
+	gputempsPath = path
+}
 
 type extraTemps struct {
 	Junction int `json:"junction"`
