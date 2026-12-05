@@ -888,6 +888,16 @@ func CreateCommandKeyboard() map[string]interface{} {
 	}
 }
 
+// vkButtonLabelLimit is VK's hard cap on a callback button label (error 911
+// "label should be not more than 40 letters length"). Model refs routinely
+// exceed it, so the label is shortened while the payload keeps the full ref.
+const vkButtonLabelLimit = 40
+
+// modelButtonLabel shortens a "provider/id" ref to fit a VK button label.
+func modelButtonLabel(ref string) string {
+	return truncateText(ref, vkButtonLabelLimit-1, "…")
+}
+
 // CreateModelsKeyboard builds an inline keyboard of model buttons. Each
 // button carries the "provider/id" reference in its callback payload; the
 // handler maps it to /r <ref>.
@@ -912,7 +922,7 @@ func CreateModelsKeyboard(models []string, currentRef string) map[string]interfa
 			row = append(row, map[string]interface{}{
 				"action": map[string]interface{}{
 					"type":    "callback",
-					"label":   ref,
+					"label":   modelButtonLabel(ref),
 					"payload": string(payloadJSON),
 				},
 				"color": color,

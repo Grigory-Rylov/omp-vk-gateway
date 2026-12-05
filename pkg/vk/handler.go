@@ -317,10 +317,13 @@ func (h *BotHandler) sendTurnResult(peerID int64, text string) {
 	}
 	kb := h.popPendingKeyboard(peerID)
 	if kb != nil {
-		if _, err := h.vkClient.SendMessageWithKeyboard(target, text, kb); err != nil && h.log != nil {
+		if _, err := h.vkClient.SendMessageWithKeyboard(target, text, kb); err == nil {
+			return
+		} else if h.log != nil {
+			// A keyboard VK rejects (bad label, too many rows) must not lose
+			// the message: retry as plain text.
 			h.log.ErrorLogf("Failed to send result with keyboard to peer %d: %v", target, err)
 		}
-		return
 	}
 	if _, err := h.vkClient.SendMessage(target, text); err != nil && h.log != nil {
 		h.log.ErrorLogf("Failed to send result to peer %d: %v", target, err)
