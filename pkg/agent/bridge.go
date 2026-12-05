@@ -796,6 +796,7 @@ func (b *Bridge) Status(ctx context.Context, peerID int64) (string, error) {
 	proc := s.proc
 	wd := s.workdir
 	active := s.turnActive
+	sessionFile := s.resumeSessionFile
 	s.mu.Unlock()
 
 	var sb strings.Builder
@@ -816,35 +817,41 @@ func (b *Bridge) Status(ctx context.Context, peerID int64) (string, error) {
 		sb.WriteString("\nСостояние: готов к работе")
 	}
 
-	if proc == nil || proc.done() || !proc.ready() {
-		return sb.String(), nil
+	if proc != nil && !proc.done() && proc.ready() {
+		if resp, err := b.request(s, proc, ctx, "get_state", nil, 10*time.Second); err == nil && resp.Success {
+			var st rpcSessionState
+			if json.Unmarshal(resp.Data, &st) == nil {
+				if st.Model != nil {
+					sb.WriteString(fmt.Sprintf("\nМодель: %s/%s", st.Model.Provider, st.Model.ID))
+				}
+				if st.ThinkingLevel != "" {
+					sb.WriteString(fmt.Sprintf(" (thinking: %s)", st.ThinkingLevel))
+				}
+				if st.MessageCount > 0 {
+					sb.WriteString(fmt.Sprintf("\nСообщений: %d", st.MessageCount))
+				}
+				if st.SessionID != "" {
+					sb.WriteString(fmt.Sprintf("\nСессия: %s", st.SessionID))
+				}
+				if st.ContextUsage != nil {
+					sb.WriteString(fmt.Sprintf("\nКонтекст: %d / %d токенов (%.0f%%)",
+						st.ContextUsage.Tokens, st.ContextUsage.ContextWindow, st.ContextUsage.Percent))
+				}
+				if st.TokensPerSecond != nil {
+					sb.WriteString(fmt.Sprintf("\nСкорость: %.1f ток/с", *st.TokensPerSecond))
+				}
+				if st.SessionFile != "" {
+					sessionFile = st.SessionFile
+				}
+			}
+		}
 	}
-	resp, err := b.request(s, proc, ctx, "get_state", nil, 10*time.Second)
-	if err != nil {
-		return sb.String(), nil
-	}
-	var st rpcSessionState
-	if err := json.Unmarshal(resp.Data, &st); err != nil {
-		return sb.String(), nil
-	}
-	if st.Model != nil {
-		sb.WriteString(fmt.Sprintf("\nМодель: %s/%s", st.Model.Provider, st.Model.ID))
-	}
-	if st.ThinkingLevel != "" {
-		sb.WriteString(fmt.Sprintf(" (thinking: %s)", st.ThinkingLevel))
-	}
-	if st.MessageCount > 0 {
-		sb.WriteString(fmt.Sprintf("\nСообщений: %d", st.MessageCount))
-	}
-	if st.SessionID != "" {
-		sb.WriteString(fmt.Sprintf("\nСессия: %s", st.SessionID))
-	}
-	if st.ContextUsage != nil {
-		sb.WriteString(fmt.Sprintf("\nКонтекст: %d / %d токенов (%.0f%%)",
-			st.ContextUsage.Tokens, st.ContextUsage.ContextWindow, st.ContextUsage.Percent))
-	}
-	if st.TokensPerSecond != nil {
-		sb.WriteString(fmt.Sprintf("\nСкорость: %.1f ток/с", *st.TokensPerSecond))
+	if sessionFile != "" {
+		if tokens, err := readSessionTokenStats(sessionFile); err == nil {
+			sb.WriteString("\n" + formatSessionTokenStats(tokens))
+		} else {
+			s.debugf("session token stats %q: %v", sessionFile, err)
+		}
 	}
 	return sb.String(), nil
 }
