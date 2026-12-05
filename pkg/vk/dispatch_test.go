@@ -58,6 +58,8 @@ type recordingBackend struct {
 	namedSessionsStub
 	launched []string // "agent|task"
 	err      error
+	models   []ModelRef
+	current  string
 }
 
 func (b *recordingBackend) EnsureSession(peerID int64) {}
@@ -71,7 +73,7 @@ func (b *recordingBackend) Status(ctx context.Context, peerID int64) (string, er
 	return "", b.err
 }
 func (b *recordingBackend) Models(ctx context.Context, peerID int64) ([]ModelRef, string, error) {
-	return nil, "", b.err
+	return b.models, b.current, b.err
 }
 func (b *recordingBackend) SetModel(ctx context.Context, peerID int64, ref string) error {
 	return b.err

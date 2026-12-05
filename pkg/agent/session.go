@@ -25,9 +25,13 @@ type peerSession struct {
 	bridge *Bridge
 	peerID int64
 
-	mu             sync.Mutex
-	proc           *process
-	workdir        string
+	mu      sync.Mutex
+	proc    *process
+	workdir string
+	// model is the user-selected "provider/model" override, persisted with
+	// the session and re-applied after every respawn. Empty keeps the
+	// launch-time --model / oh-my-pi default.
+	model          string
 	turnActive     bool
 	turnAborted    bool
 	turnText       strings.Builder
@@ -885,6 +889,10 @@ func (b *Bridge) negotiate(s *peerSession, proc *process, readyLine string) {
 			s.debugf("protocol v2 negotiated")
 		}
 	}
+	// Re-apply the session's persisted model before the process is marked
+	// ready: a /clear, /new, crash respawn or gateway restart must not
+	// silently revert to the launch-time --model.
+	b.applyStoredModel(s, proc)
 	// Capture the session id/file right after the ready handshake, so even a
 	// gateway killed before the first turn can later resume this coprocess.
 	b.refreshSessionState(s, proc)

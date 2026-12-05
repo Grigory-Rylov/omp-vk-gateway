@@ -232,6 +232,7 @@ func (b *Bridge) SwitchSession(ctx context.Context, peerID int64, alias string) 
 	if st.Workdir != "" {
 		s.workdir = st.Workdir
 	}
+	s.model = st.Model
 	s.resumeSessionID = st.SessionID
 	s.resumeSessionFile = st.SessionFile
 	s.inFlightRuns = map[string]*runDescriptor{}
@@ -350,7 +351,7 @@ func (b *Bridge) DeleteSession(ctx context.Context, peerID int64, alias string) 
 		if _, err := os.Stat(def); os.IsNotExist(err) {
 			s := b.session(peerID)
 			s.mu.Lock()
-			seed := peerState{Workdir: s.workdir, PeerID: peerID, LastUsed: nowRFC3339()}
+			seed := peerState{Workdir: s.workdir, Model: s.model, PeerID: peerID, LastUsed: nowRFC3339()}
 			s.mu.Unlock()
 			data, _ := json.Marshal(seed)
 			if err := os.WriteFile(def+".tmp", data, 0o644); err != nil {

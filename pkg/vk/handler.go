@@ -419,7 +419,7 @@ func (h *BotHandler) handleCommand(input string, peerID int64) string {
 			"/status — Статус агента: модель, сессия, контекст, GPU (если есть nvidia-smi)\n" +
 			"/log — Отправить файлы из папки debug/\n" +
 			"/m, /models — Список доступных моделей\n" +
-			"/r [provider/model] — Переключить текущую модель\n" +
+			"/r [provider/model] — Переключить текущую модель (без аргумента — список с клавиатурой)\n" +
 			"/abort — Остановить текущий ответ\n" +
 			"/restart — Перезапустить агент-процесс(ы) oh-my-pi\n" +
 			"/triggers — Триггеры из config.json (кнопки)\n" +
@@ -784,7 +784,9 @@ func (h *BotHandler) handleModelsList(peerID int64) string {
 func (h *BotHandler) handleModelSwitch(input string, peerID int64) string {
 	parts := strings.SplitN(input, " ", 2)
 	if len(parts) < 2 || strings.TrimSpace(parts[1]) == "" {
-		return "Укажите модель: /r provider/model\nСписок моделей: /m"
+		// Keep the documented no-argument behavior: show the list (with
+		// the model keyboard) instead of just a usage hint.
+		return h.handleModelsList(peerID)
 	}
 	ref := strings.TrimSpace(parts[1])
 

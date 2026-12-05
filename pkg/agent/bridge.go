@@ -132,6 +132,7 @@ func (b *Bridge) persistStateLocked(s *peerSession) {
 		Workdir:      s.workdir,
 		SessionID:    s.resumeSessionID,
 		SessionFile:  s.resumeSessionFile,
+		Model:        s.model,
 		InFlightRuns: s.inFlightRuns,
 		LastPrompt:   s.lastPrompt,
 		Alias:        s.alias,
@@ -184,9 +185,12 @@ type runDescriptor struct {
 // session, agent-state-<alias>.json for a named one). Sessions are keyed
 // by alias; a peer points at its active session via active-<peerID>.json.
 type peerState struct {
-	Workdir      string                    `json:"workdir,omitempty"`
-	SessionID    string                    `json:"sessionId,omitempty"`
-	SessionFile  string                    `json:"sessionFile,omitempty"`
+	Workdir     string `json:"workdir,omitempty"`
+	SessionID   string `json:"sessionId,omitempty"`
+	SessionFile string `json:"sessionFile,omitempty"`
+	// Model is the user-selected "provider/model" override chosen with
+	// /r. It is per session and re-applied after a respawn/restart.
+	Model        string                    `json:"model,omitempty"`
 	InFlightRuns map[string]*runDescriptor `json:"inFlightRuns,omitempty"`
 	// LastPrompt is the plain-text prompt of the peer's in-flight normal turn
 	// (empty once the turn settles). A restart/reboot with a non-empty value
@@ -316,6 +320,7 @@ func (b *Bridge) resumePeer(peerID int64, alias string, st peerState, hasCmd boo
 	if st.Workdir != "" {
 		s.workdir = st.Workdir
 	}
+	s.model = st.Model
 	s.resumeSessionID = st.SessionID
 	s.resumeSessionFile = st.SessionFile
 	s.inFlightRuns = map[string]*runDescriptor{}
@@ -845,18 +850,29 @@ func (b *Bridge) Status(ctx context.Context, peerID int64) (string, error) {
 }
 
 // Models lists the peer's available models and the current "provider/id".
+// It waits for the coprocess to finish its startup handshake: /m is often
+// the first command sent to a freshly spawned peer, and failing it with
+// "агент-процесс недоступен" until the next message would be needlessly
+// confusing.
 func (b *Bridge) Models(ctx context.Context, peerID int64) ([]vk.ModelRef, string, error) {
 	s := b.session(peerID)
-	s.mu.Lock()
-	proc := s.proc
-	s.mu.Unlock()
-	if proc == nil || proc.done() || !proc.ready() {
+	proc, err := s.waitReady(ctx)
+	if err != nil {
+		return nil, "", fmt.Errorf("агент-процесс недоступен: %w", err)
+	}
+	if proc.done() {
 		return nil, "", fmt.Errorf("агент-процесс недоступен")
 	}
 
 	resp, err := b.request(s, proc, ctx, "get_available_models", nil, 15*time.Second)
 	if err != nil {
 		return nil, "", err
+	}
+	if !resp.Success {
+		if resp.Error != "" {
+			return nil, "", fmt.Errorf("get_available_models: %s", resp.Error)
+		}
+		return nil, "", fmt.Errorf("get_available_models: отклонено агентом")
 	}
 	var out struct {
 		Models []rpcModel `json:"models"`
@@ -873,7 +889,7 @@ func (b *Bridge) Models(ctx context.Context, peerID int64) ([]vk.ModelRef, strin
 	}
 
 	current := ""
-	if stResp, err := b.request(s, proc, ctx, "get_state", nil, 10*time.Second); err == nil {
+	if stResp, err := b.request(s, proc, ctx, "get_state", nil, 10*time.Second); err == nil && stResp.Success {
 		var st rpcSessionState
 		if json.Unmarshal(stResp.Data, &st) == nil && st.Model != nil && st.Model.Provider != "" {
 			current = st.Model.Provider + "/" + st.Model.ID
@@ -882,27 +898,76 @@ func (b *Bridge) Models(ctx context.Context, peerID int64) ([]vk.ModelRef, strin
 	return refs, current, nil
 }
 
-// SetModel switches the peer's model by "provider/model" reference.
+// SetModel switches the peer's model by "provider/model" reference and
+// persists the choice with the session. The override is re-applied after a
+// respawn, so /clear, /new and a gateway restart keep the selected model
+// instead of silently falling back to the launch-time --model.
 func (b *Bridge) SetModel(ctx context.Context, peerID int64, ref string) error {
-	s := b.session(peerID)
-	s.mu.Lock()
-	proc := s.proc
-	s.mu.Unlock()
-	if proc == nil || proc.done() || !proc.ready() {
-		return fmt.Errorf("агент-процесс недоступен")
-	}
 	parts := strings.SplitN(ref, "/", 2)
 	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
 		return fmt.Errorf("ожидался формат provider/model, получено %q (список: /m)", ref)
 	}
-	_, err := b.request(s, proc, ctx, "set_model", map[string]interface{}{
-		"provider": parts[0],
-		"modelId":  parts[1],
-	}, 15*time.Second)
+	s := b.session(peerID)
+	proc, err := s.waitReady(ctx)
 	if err != nil {
+		return fmt.Errorf("агент-процесс недоступен: %w", err)
+	}
+	if proc.done() {
+		return fmt.Errorf("агент-процесс недоступен")
+	}
+	if err := b.setModelOnProcess(ctx, s, proc, parts[0], parts[1]); err != nil {
 		return fmt.Errorf("модель %q: %w", ref, err)
 	}
+	s.mu.Lock()
+	s.model = ref
+	b.persistStateLocked(s)
+	s.mu.Unlock()
 	return nil
+}
+
+// setModelOnProcess issues the RPC and turns an explicit agent rejection
+// into an error; request itself reports only transport/timeout failures.
+func (b *Bridge) setModelOnProcess(ctx context.Context, s *peerSession, proc *process, provider, modelID string) error {
+	resp, err := b.request(s, proc, ctx, "set_model", map[string]interface{}{
+		"provider": provider,
+		"modelId":  modelID,
+	}, 15*time.Second)
+	if err != nil {
+		return err
+	}
+	if !resp.Success {
+		if resp.Error != "" {
+			return fmt.Errorf("%s", resp.Error)
+		}
+		return fmt.Errorf("set_model отклонено агентом")
+	}
+	return nil
+}
+
+// applyStoredModel re-applies the session's persisted model override after
+// the ready handshake. A stale/invalid override is logged and ignored; the
+// process keeps the launch-time model rather than failing to start.
+func (b *Bridge) applyStoredModel(s *peerSession, proc *process) {
+	s.mu.Lock()
+	ref := s.model
+	s.mu.Unlock()
+	if ref == "" || proc == nil || proc.done() {
+		return
+	}
+	parts := strings.SplitN(ref, "/", 2)
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		if b.log != nil {
+			b.log.WarnLogf("peer %d: ignoring invalid persisted model %q", s.peerID, ref)
+		}
+		return
+	}
+	if err := b.setModelOnProcess(context.Background(), s, proc, parts[0], parts[1]); err != nil {
+		if b.log != nil {
+			b.log.WarnLogf("peer %d: restoring model %q failed: %v", s.peerID, ref, err)
+		}
+		return
+	}
+	s.debugf("restored model %q", ref)
 }
 
 // request sends a command and waits for its correlated response.
@@ -921,10 +986,14 @@ func (b *Bridge) request(s *peerSession, proc *process, ctx context.Context,
 	// not the default generated above (or the response is dropped and the
 	// request times out even though the command was accepted).
 	id, _ := req["id"].(string)
+	// Register the pending response before writing: a fast local coprocess
+	// can answer in the window between write and addPending, and that reply
+	// would otherwise be dropped as an unknown id.
+	ch := proc.addPending(id)
 	if err := proc.write(req); err != nil {
+		proc.dropPending(id)
 		return nil, err
 	}
-	ch := proc.addPending(id)
 
 	effTimeout := timeout
 	select {

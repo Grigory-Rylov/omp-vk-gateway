@@ -143,13 +143,15 @@ func TestSwitchSessionSwapsAndPersists(t *testing.T) {
 
 	defFile := filepath.Join(dir, "agent-state.json")
 	projFile := filepath.Join(dir, "agent-state-proj.json")
-	writeStateFile(t, defFile, peerState{Workdir: "/w/default", SessionID: "sess-def", SessionFile: "/store/def.jsonl"})
+	writeStateFile(t, defFile, peerState{Workdir: "/w/default", SessionID: "sess-def", SessionFile: "/store/def.jsonl",
+		Model: "maya/qwen-default"})
 	writeStateFile(t, projFile, peerState{Alias: "proj", Workdir: "/w/proj", SessionID: "sess-proj",
-		SessionFile: "/store/proj.jsonl", LastPrompt: "доделать"})
+		SessionFile: "/store/proj.jsonl", LastPrompt: "доделать", Model: "maya/qwen-proj"})
 
 	// Peer starts on the default session with live in-flight state.
 	s.mu.Lock()
 	s.workdir = "/w/default"
+	s.model = "maya/qwen-default"
 	s.resumeSessionID = "sess-def"
 	s.resumeSessionFile = "/store/def.jsonl"
 	s.lastPrompt = "дефолтный промпт"
@@ -162,11 +164,12 @@ func TestSwitchSessionSwapsAndPersists(t *testing.T) {
 	s.mu.Lock()
 	gotAlias, gotWd := s.alias, s.workdir
 	gotID, gotFile, gotPrompt := s.resumeSessionID, s.resumeSessionFile, s.lastPrompt
+	gotModel := s.model
 	gotSwitch := s.switchRequested
 	s.mu.Unlock()
-	if gotAlias != "proj" || gotWd != "/w/proj" || gotID != "sess-proj" || gotFile != "/store/proj.jsonl" || gotPrompt != "доделать" {
-		t.Fatalf("switch did not adopt the target session: alias=%q wd=%q id=%q file=%q prompt=%q",
-			gotAlias, gotWd, gotID, gotFile, gotPrompt)
+	if gotAlias != "proj" || gotWd != "/w/proj" || gotID != "sess-proj" || gotFile != "/store/proj.jsonl" || gotPrompt != "доделать" || gotModel != "maya/qwen-proj" {
+		t.Fatalf("switch did not adopt the target session: alias=%q wd=%q id=%q file=%q prompt=%q model=%q",
+			gotAlias, gotWd, gotID, gotFile, gotPrompt, gotModel)
 	}
 	if gotSwitch {
 		t.Fatal("no live process: switch must not arm a respawn flag")
@@ -175,7 +178,7 @@ func TestSwitchSessionSwapsAndPersists(t *testing.T) {
 
 	// Leaving persisted the default session's live state under its own file.
 	defSt := readStateFile(t, defFile)
-	if defSt.SessionFile != "/store/def.jsonl" || defSt.LastPrompt != "дефолтный промпт" {
+	if defSt.SessionFile != "/store/def.jsonl" || defSt.LastPrompt != "дефолтный промпт" || defSt.Model != "maya/qwen-default" {
 		t.Fatalf("default session state lost on switch: %+v", defSt)
 	}
 
@@ -192,9 +195,10 @@ func TestSwitchSessionSwapsAndPersists(t *testing.T) {
 	}
 	s.mu.Lock()
 	gotAlias, gotFile = s.alias, s.resumeSessionFile
+	gotModel = s.model
 	s.mu.Unlock()
-	if gotAlias != "" || gotFile != "/store/def.jsonl" {
-		t.Fatalf("switch to default did not restore the default session: alias=%q file=%q", gotAlias, gotFile)
+	if gotAlias != "" || gotFile != "/store/def.jsonl" || gotModel != "maya/qwen-default" {
+		t.Fatalf("switch to default did not restore the default session: alias=%q file=%q model=%q", gotAlias, gotFile, gotModel)
 	}
 	assertPointer(t, dir, 22, "")
 	if st := readStateFile(t, projFile); st.SessionFile != "/store/proj.jsonl" {
@@ -315,6 +319,7 @@ func TestResumePeersUsesActivePointer(t *testing.T) {
 
 	writeStateFile(t, filepath.Join(dir, "agent-state-proj.json"), peerState{
 		Alias: "proj", Workdir: "/w/proj", SessionID: "sess-p", SessionFile: "/store/p.jsonl",
+		Model:        "maya/qwen-proj",
 		InFlightRuns: map[string]*runDescriptor{"r1": {Agent: "developer", Task: "job"}},
 		LastPrompt:   "доделать",
 	})
@@ -327,11 +332,12 @@ func TestResumePeersUsesActivePointer(t *testing.T) {
 	s.mu.Lock()
 	gotAlias, gotWd := s.alias, s.workdir
 	gotID, gotFile, gotPrompt := s.resumeSessionID, s.resumeSessionFile, s.lastPrompt
+	gotModel := s.model
 	_, hasRun := s.inFlightRuns["r1"]
 	s.mu.Unlock()
-	if gotAlias != "proj" || gotWd != "/w/proj" || gotID != "sess-p" || gotFile != "/store/p.jsonl" || gotPrompt != "доделать" {
-		t.Fatalf("pointer resume wrong: alias=%q wd=%q id=%q file=%q prompt=%q",
-			gotAlias, gotWd, gotID, gotFile, gotPrompt)
+	if gotAlias != "proj" || gotWd != "/w/proj" || gotID != "sess-p" || gotFile != "/store/p.jsonl" || gotPrompt != "доделать" || gotModel != "maya/qwen-proj" {
+		t.Fatalf("pointer resume wrong: alias=%q wd=%q id=%q file=%q prompt=%q model=%q",
+			gotAlias, gotWd, gotID, gotFile, gotPrompt, gotModel)
 	}
 	if !hasRun {
 		t.Fatal("in-flight run descriptor not seeded from the alias state")
