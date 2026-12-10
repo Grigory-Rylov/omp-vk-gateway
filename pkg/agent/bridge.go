@@ -53,6 +53,7 @@ type Bridge struct {
 	stateDir       string // per-peer state files for restart survival
 	log            *logger.Logger
 	thinker        func(peerID int64, line string) error
+	textSink       func(peerID int64, text string) error
 	runAgentResult func(peerID int64, text string) error
 	reRunResult    func(peerID int64, text string) error
 	readyTimeout   time.Duration
@@ -400,6 +401,30 @@ func (b *Bridge) SetThinkingCallback(fn func(peerID int64, line string) error) {
 	b.mu.Unlock()
 }
 
+// SetTextCallback registers the sink (peerID, text) for completed assistant
+// text messages. It delivers each text answer immediately, so a long or
+// steered turn is not silent until a terminal agent_end.
+func (b *Bridge) SetTextCallback(fn func(peerID int64, text string) error) {
+	b.mu.Lock()
+	b.textSink = fn
+	b.mu.Unlock()
+}
+
+func (b *Bridge) deliverAssistantText(s *peerSession, text string) {
+	if text == "" {
+		return
+	}
+	b.mu.Lock()
+	fn := b.textSink
+	b.mu.Unlock()
+	if fn == nil {
+		return
+	}
+	if err := fn(s.peerID, text); err != nil && b.log != nil {
+		b.log.WarnLogf("Failed to deliver assistant text to peer %d: %v", s.peerID, err)
+	}
+}
+
 // SetSubagentSubscription toggles mirroring of subagent activity (the
 // lead -> developer -> reviewer/qa chain) to the reasoning peer. level is
 // "progress" (lifecycle + progress digest) or "events" (full subagent
@@ -616,7 +641,9 @@ func (b *Bridge) ProcessMessage(ctx context.Context, message string, peerID int6
 	s.turnAborted = false
 	s.badToolRetries = 0
 	s.turnText.Reset()
+	s.turnStreamText.Reset()
 	s.turnThinking.Reset()
+	s.lastSentText = ""
 	s.resetSubagentStateLocked()
 	s.lastPrompt = message
 	b.persistStateLocked(s)
