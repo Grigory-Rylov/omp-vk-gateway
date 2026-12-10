@@ -35,7 +35,9 @@ type peerSession struct {
 	turnActive     bool
 	turnAborted    bool
 	turnText       strings.Builder
+	turnStreamText strings.Builder
 	turnThinking   strings.Builder
+	lastSentText   string
 	turnDone       chan turnResult
 	resetCh        chan struct{}
 	resetRequested bool
@@ -569,7 +571,7 @@ func (b *Bridge) handleMessageUpdate(s *peerSession, frame map[string]interface{
 		}
 		s.mu.Lock()
 		if s.turnActive {
-			s.turnText.WriteString(delta)
+			s.turnStreamText.WriteString(delta)
 		}
 		s.mu.Unlock()
 	}
@@ -585,7 +587,7 @@ func (b *Bridge) handleMessageStart(s *peerSession, frame map[string]interface{}
 	}
 	s.mu.Lock()
 	if s.turnActive {
-		s.turnText.Reset()
+		s.turnStreamText.Reset()
 		s.turnThinking.Reset()
 	}
 	s.mu.Unlock()
@@ -605,15 +607,30 @@ func (b *Bridge) handleMessageEnd(s *peerSession, frame map[string]interface{}) 
 		return
 	}
 	text := assistantMessageText(msg)
+	// Assistant messages that also carry tool calls are intermediate
+	// narration, not the answer to the user: sending them immediately would
+	// leak reasoning-like prose into the chat.
+	intermediate := assistantMessageHasToolCall(msg)
 	thinking := ""
+	delivered := false
 	s.mu.Lock()
 	if s.turnActive {
-		s.turnText.Reset()
-		s.turnText.WriteString(text)
+		if text != "" {
+			s.turnText.Reset()
+			s.turnText.WriteString(text)
+		}
+		if text != "" && !intermediate {
+			s.lastSentText = text
+			delivered = true
+		}
 		thinking = s.turnThinking.String()
 		s.turnThinking.Reset()
 	}
 	s.mu.Unlock()
+
+	if delivered {
+		b.deliverAssistantText(s, text)
+	}
 	if thinking != "" {
 		b.mirrorLine(s, "💭 "+strings.TrimSpace(thinking))
 	}
@@ -637,6 +654,17 @@ func assistantMessageText(msg map[string]interface{}) string {
 		}
 	}
 	return sb.String()
+}
+
+func assistantMessageHasToolCall(msg map[string]interface{}) bool {
+	items, _ := msg["content"].([]interface{})
+	for _, it := range items {
+		m, ok := it.(map[string]interface{})
+		if ok && strOf(m["type"]) == "toolCall" {
+			return true
+		}
+	}
+	return false
 }
 
 // mirrorToolStart mirrors a tool start line to the thinking peer.
@@ -731,10 +759,21 @@ func (b *Bridge) handleAgentEnd(s *peerSession, frame map[string]interface{}) {
 		return
 	}
 	text := s.turnText.String()
+	if text == "" {
+		text = s.turnStreamText.String()
+	}
+	if text == s.lastSentText {
+		text = ""
+	}
 	aborted := s.turnAborted
+	if text == "" && !aborted && s.lastSentText == "" {
+		text = "✅ Готово"
+	}
 	thinking := s.turnThinking.String()
 	s.turnText.Reset()
+	s.turnStreamText.Reset()
 	s.turnThinking.Reset()
+	s.lastSentText = ""
 
 	if !aborted && looksLikeBadToolCall(text) && s.badToolRetries < maxBadToolRetries {
 		// The model emitted a tool-call attempt as plain text: nothing was
