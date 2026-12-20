@@ -139,6 +139,7 @@ func main() {
 	handler := vk.NewBotHandler(vkClient, backend, log,
 		cfg.PeerID, cfg.ThinkingPeerID, workdir, cfg.Triggers)
 	handler.SetAttachmentsDir(filepath.Join(workdir, "attachments"))
+	handler.SetStateDir(filepath.Join(workdir, "debug"))
 	if len(cfg.AgentNames) > 0 {
 		handler.SetAgentNames(cfg.AgentNames)
 	}

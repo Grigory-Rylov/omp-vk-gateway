@@ -150,6 +150,14 @@ type BotHandler struct {
 	triggers          []Trigger
 	runningTriggers   sync.Map
 	restartSignalFile string
+
+	// Task-message pinning: for each peer, the conversation_message_id of the
+	// first user message of every session (keyed by session alias, "" = the
+	// default session). The active session's entry is the message pinned in
+	// the chat.
+	pinMu        sync.Mutex
+	pinnedTasks  map[int64]map[string]int64
+	pinStateFile string
 }
 
 const maxConcurrentHandlers = 10
@@ -173,6 +181,7 @@ func NewBotHandler(vkClient *BotClient, backend AgentBackend, log *logger.Logger
 		pendingKeyboards:  make(map[int64]map[string]interface{}),
 		waitingCounts:     make(map[int64]int),
 		generations:       make(map[int64]uint64),
+		pinnedTasks:       make(map[int64]map[string]int64),
 		semaphore:         make(chan struct{}, maxConcurrentHandlers),
 		restartSignalFile: ".agent-restart",
 	}
@@ -189,6 +198,17 @@ func (h *BotHandler) SetRestartSignalFile(name string) {
 // is sent to the peer's agent backend. The returned string is the reply to
 // send back to VK (empty = nothing to send).
 func (h *BotHandler) ProcessMessage(message string, peerID int64) string {
+	return h.processMessage(message, peerID, 0)
+}
+
+// ProcessMessageFrom runs one VK message carrying the conversation message
+// id (cmid) of the user's message, so the first message of a session can be
+// pinned in the chat as the task being worked on.
+func (h *BotHandler) ProcessMessageFrom(message string, peerID, cmid int64) string {
+	return h.processMessage(message, peerID, cmid)
+}
+
+func (h *BotHandler) processMessage(message string, peerID, cmid int64) string {
 	h.backend.EnsureSession(peerID)
 
 	message = h.normalizeAgentMentions(message)
@@ -218,6 +238,7 @@ func (h *BotHandler) ProcessMessage(message string, peerID int64) string {
 		return fmt.Sprintf("Неизвестная команда: %s. Напишите /help для списка команд.", command)
 	}
 
+	h.pinSessionTask(peerID, cmid)
 	h.launchTurn(command, peerID)
 	return ""
 }
@@ -503,6 +524,7 @@ func (h *BotHandler) handleClear(peerID int64) string {
 		wd, _ = os.Getwd()
 	}
 	h.cancelActiveRequest(peerID)
+	alias := h.activeSessionAlias(peerID)
 	if err := h.backend.ResetSession(ctx, peerID, ""); err != nil {
 		if h.log != nil {
 			h.log.WarnLogf("/clear for peer %d: %v", peerID, err)
@@ -510,6 +532,7 @@ func (h *BotHandler) handleClear(peerID int64) string {
 		return fmt.Sprintf("❌ Не удалось очистить сессию: %v", err)
 	}
 	h.bumpPeerGeneration(peerID)
+	h.unpinSessionTask(peerID, alias, true)
 	return fmt.Sprintf("История очищена.\nРабочая директория: %s", wd)
 }
 
@@ -547,6 +570,7 @@ func (h *BotHandler) handleNewSession(input string, peerID int64) string {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+	alias := h.activeSessionAlias(peerID)
 	if err := h.backend.ResetSession(ctx, peerID, absPath); err != nil {
 		if h.log != nil {
 			h.log.ErrorLogf("ResetSession for peer %d: %v", peerID, err)
@@ -555,6 +579,7 @@ func (h *BotHandler) handleNewSession(input string, peerID int64) string {
 	}
 
 	h.bumpPeerGeneration(peerID)
+	h.unpinSessionTask(peerID, alias, true)
 	if h.log != nil {
 		h.log.InfoLogf("Session reset for peer %d, working dir: %s", peerID, absPath)
 	}
@@ -611,6 +636,7 @@ func (h *BotHandler) handleNewNamedSession(input string, peerID int64) string {
 	h.cancelActiveRequest(peerID)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+	oldAlias := h.activeSessionAlias(peerID)
 	if err := h.backend.NewSessionNamed(ctx, peerID, alias, workdir); err != nil {
 		if h.log != nil {
 			h.log.WarnLogf("/new for peer %d: %v", peerID, err)
@@ -618,6 +644,7 @@ func (h *BotHandler) handleNewNamedSession(input string, peerID int64) string {
 		return fmt.Sprintf("❌ Не удалось создать сессию: %v", err)
 	}
 	h.bumpPeerGeneration(peerID)
+	h.switchPinnedTask(peerID, oldAlias, alias)
 	if h.log != nil {
 		h.log.InfoLogf("New session %q for peer %d, working dir: %s", alias, peerID, h.activeWorkdir(peerID))
 	}
@@ -634,6 +661,7 @@ func (h *BotHandler) handleSwitchSession(input string, peerID int64) string {
 	h.cancelActiveRequest(peerID)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+	oldAlias := h.activeSessionAlias(peerID)
 	if err := h.backend.SwitchSession(ctx, peerID, alias); err != nil {
 		if h.log != nil {
 			h.log.WarnLogf("/switch for peer %d: %v", peerID, err)
@@ -641,6 +669,7 @@ func (h *BotHandler) handleSwitchSession(input string, peerID int64) string {
 		return fmt.Sprintf("❌ %v", err)
 	}
 	h.bumpPeerGeneration(peerID)
+	h.switchPinnedTask(peerID, oldAlias, normalizeSessionAlias(alias))
 	return fmt.Sprintf("Переключено на сессию %s\nРабочая директория: %s", alias, h.activeWorkdir(peerID))
 }
 
@@ -669,16 +698,7 @@ func (h *BotHandler) handleDeleteSession(input string, peerID int64) string {
 	}
 	// Note in the reply when the deleted session was the active one (the
 	// backend switches the peer to default before removing it).
-	wasActive := false
-	if list, err := h.backend.ListSessions(peerID); err == nil {
-		for _, line := range strings.Split(list, "\n") {
-			fields := strings.Fields(line)
-			if strings.HasPrefix(line, "▶ ") && len(fields) >= 2 && fields[1] == alias {
-				wasActive = true
-				break
-			}
-		}
-	}
+	wasActive := h.activeSessionAlias(peerID) == normalizeSessionAlias(alias)
 	h.cancelActiveRequest(peerID)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -688,6 +708,7 @@ func (h *BotHandler) handleDeleteSession(input string, peerID int64) string {
 		}
 		return fmt.Sprintf("❌ Не удалось удалить сессию: %v", err)
 	}
+	h.forgetDeletedSession(peerID, normalizeSessionAlias(alias), wasActive)
 	reply := fmt.Sprintf("Сессия %s удалена.", alias)
 	if wasActive {
 		reply += "\nЭто была активная сессия — переключено на default."
@@ -1156,7 +1177,13 @@ func (h *BotHandler) handleIncomingMessage(
 	logger.DebugToFile("[handler] goroutine: peerID=%d, targetPeer=%d, text=%s",
 		msg.PeerID, targetPeer, truncateText(fullText, 100, "..."))
 
-	reply := h.ProcessMessage(fullText, msg.PeerID)
+	cmid := msg.ConversationMessageID
+	if cmid == 0 {
+		if full, ok := fullMsgMap[msg.ID]; ok {
+			cmid = full.ConversationMessageID
+		}
+	}
+	reply := h.ProcessMessageFrom(fullText, msg.PeerID, cmid)
 	if reply != "" {
 		h.sendTurnResult(msg.PeerID, reply)
 	}
