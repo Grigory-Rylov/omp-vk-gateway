@@ -64,14 +64,15 @@ type DownloadedAttachment struct {
 }
 
 type VKMessage struct {
-	ID          int64          `json:"id"`
-	PeerID      int64          `json:"peer_id"`
-	FromID      int64          `json:"from_id"`
-	Date        int64          `json:"date"`
-	Text        string         `json:"text"`
-	Payload     string         `json:"payload,omitempty"`
-	EventID     string         `json:"event_id,omitempty"`
-	Attachments []VKAttachment `json:"attachments,omitempty"`
+	ID                    int64          `json:"id"`
+	PeerID                int64          `json:"peer_id"`
+	FromID                int64          `json:"from_id"`
+	Date                  int64          `json:"date"`
+	Text                  string         `json:"text"`
+	ConversationMessageID int64          `json:"conversation_message_id"`
+	Payload               string         `json:"payload,omitempty"`
+	EventID               string         `json:"event_id,omitempty"`
+	Attachments           []VKAttachment `json:"attachments,omitempty"`
 }
 
 type APIErrorResponse struct {
@@ -443,11 +444,12 @@ func parseMessageNewUpdate(object map[string]interface{}) VKMessage {
 	}
 
 	msg := VKMessage{
-		ID:     id,
-		PeerID: toInt64(raw["peer_id"]),
-		FromID: toInt64(raw["from_id"]),
-		Date:   toInt64(raw["date"]),
-		Text:   toString(raw["text"]),
+		ID:                    id,
+		PeerID:                toInt64(raw["peer_id"]),
+		FromID:                toInt64(raw["from_id"]),
+		Date:                  toInt64(raw["date"]),
+		Text:                  toString(raw["text"]),
+		ConversationMessageID: toInt64(raw["conversation_message_id"]),
 	}
 
 	if atts, ok := raw["attachments"].([]interface{}); ok {
@@ -617,6 +619,32 @@ func (c *BotClient) EditMessage(peerID, messageID int64, text string, keyboard m
 	}
 
 	_, err := c.doRequestPOST("messages.edit", params)
+	return err
+}
+
+// PinMessage pins a chat message in the peer's conversation. Requires the
+// community token with the messages scope and the community being an admin
+// of the chat; VK keeps one pinned message per chat, so pinning another
+// replaces the previous one.
+func (c *BotClient) PinMessage(peerID, conversationMessageID int64) error {
+	params := map[string]interface{}{
+		"peer_id":                 peerID,
+		"conversation_message_id": conversationMessageID,
+		"v":                       c.apiVersion,
+		"access_token":            c.token,
+	}
+	_, err := c.doRequestPOST("messages.pin", params)
+	return err
+}
+
+// UnpinMessage removes the pinned message of the peer's chat.
+func (c *BotClient) UnpinMessage(peerID int64) error {
+	params := map[string]interface{}{
+		"peer_id":      peerID,
+		"v":            c.apiVersion,
+		"access_token": c.token,
+	}
+	_, err := c.doRequestPOST("messages.unpin", params)
 	return err
 }
 

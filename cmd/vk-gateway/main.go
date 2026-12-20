@@ -139,6 +139,7 @@ func main() {
 	handler := vk.NewBotHandler(vkClient, backend, log,
 		cfg.PeerID, cfg.ThinkingPeerID, workdir, cfg.Triggers)
 	handler.SetAttachmentsDir(filepath.Join(workdir, "attachments"))
+	handler.SetStateDir(filepath.Join(workdir, "debug"))
 	if len(cfg.AgentNames) > 0 {
 		handler.SetAgentNames(cfg.AgentNames)
 	}
@@ -170,6 +171,21 @@ func main() {
 			return nil
 		})
 	}
+
+	// Deliver each completed assistant text message immediately. Final text is
+	// otherwise held until agent_end, which can be deferred for a long or
+	// steered turn, leaving the chat with only reasoning messages.
+	backend.SetTextCallback(func(peerID int64, text string) error {
+		target := peerID
+		if cfg.PeerID > 0 {
+			target = cfg.PeerID
+		}
+		if _, err := vkClient.SendMessage(target, text); err != nil {
+			log.WarnLogf("Failed to deliver assistant text to peer %d: %v", target, err)
+			return err
+		}
+		return nil
+	})
 
 	// A restart re-sends a peer's interrupted in-flight turn on its --resume
 	// session; the resulting answer has no incoming VK message to reply to,
