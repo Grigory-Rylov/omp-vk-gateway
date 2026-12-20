@@ -37,6 +37,11 @@ type peerSession struct {
 	turnText       strings.Builder
 	turnStreamText strings.Builder
 	turnThinking   strings.Builder
+	// turnError holds the error message of an assistant message that ended
+	// with stopReason "error" (e.g. the model endpoint returned HTTP 400).
+	// A turn that produced no text because of an error is reported as that
+	// error, never as the "Готово" completion placeholder.
+	turnError      string
 	lastSentText   string
 	turnDone       chan turnResult
 	resetCh        chan struct{}
@@ -589,6 +594,7 @@ func (b *Bridge) handleMessageStart(s *peerSession, frame map[string]interface{}
 	if s.turnActive {
 		s.turnStreamText.Reset()
 		s.turnThinking.Reset()
+		s.turnError = ""
 	}
 	s.mu.Unlock()
 }
@@ -605,6 +611,13 @@ func (b *Bridge) handleMessageEnd(s *peerSession, frame map[string]interface{}) 
 	}
 	if strOf(msg["role"]) != "assistant" {
 		return
+	}
+	if errMsg := assistantMessageError(msg); errMsg != "" {
+		s.mu.Lock()
+		if s.turnActive {
+			s.turnError = errMsg
+		}
+		s.mu.Unlock()
 	}
 	text := assistantMessageText(msg)
 	// Assistant messages that also carry tool calls are intermediate
@@ -654,6 +667,33 @@ func assistantMessageText(msg map[string]interface{}) string {
 		}
 	}
 	return sb.String()
+}
+
+// assistantMessageError returns a short, user-facing error for an assistant
+// message that ended with stopReason "error" (e.g. the model endpoint
+// rejected the request with HTTP 400). Empty for normal messages.
+func assistantMessageError(msg map[string]interface{}) string {
+	if strOf(msg["stopReason"]) != "error" {
+		return ""
+	}
+	text := strings.TrimSpace(strOf(msg["errorMessage"]))
+	// Drop the trailing "raw-http-request=..." debug line (path on host).
+	if i := strings.Index(text, "\nraw-http-request="); i >= 0 {
+		text = strings.TrimSpace(text[:i])
+	}
+	// Some providers prefix the HTTP status twice ("400 400 ...").
+	if code := fmt.Sprint(msg["errorStatus"]); code != "" && code != "<nil>" {
+		text = strings.TrimPrefix(text, code+" "+code+" ")
+		text = strings.TrimPrefix(text, code+" ")
+	}
+	if text == "" {
+		if code := fmt.Sprint(msg["errorStatus"]); code != "" && code != "<nil>" {
+			text = "HTTP " + code
+		} else {
+			text = "неизвестная ошибка модели"
+		}
+	}
+	return text
 }
 
 func assistantMessageHasToolCall(msg map[string]interface{}) bool {
@@ -767,12 +807,17 @@ func (b *Bridge) handleAgentEnd(s *peerSession, frame map[string]interface{}) {
 	}
 	aborted := s.turnAborted
 	if text == "" && !aborted && s.lastSentText == "" {
-		text = "✅ Готово"
+		if s.turnError != "" {
+			text = "✘ Ошибка модели: " + s.turnError
+		} else {
+			text = "✅ Готово"
+		}
 	}
 	thinking := s.turnThinking.String()
 	s.turnText.Reset()
 	s.turnStreamText.Reset()
 	s.turnThinking.Reset()
+	s.turnError = ""
 	s.lastSentText = ""
 
 	if !aborted && looksLikeBadToolCall(text) && s.badToolRetries < maxBadToolRetries {

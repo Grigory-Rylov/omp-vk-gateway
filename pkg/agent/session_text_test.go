@@ -134,3 +134,68 @@ func TestThinkingOnlyTurnDoesNotSendReasoning(t *testing.T) {
 		t.Fatalf("turn result = %q, want completion placeholder", res.text)
 	}
 }
+
+func TestErrorTurnReportsModelError(t *testing.T) {
+	b := &Bridge{}
+	s := &peerSession{
+		bridge:     b,
+		turnActive: true,
+		peerID:     2000000001,
+		turnDone:   make(chan turnResult, 1),
+	}
+	assistant := map[string]interface{}{"message": map[string]interface{}{
+		"role":        "assistant",
+		"content":     []interface{}{},
+		"stopReason":  "error",
+		"errorStatus": float64(400),
+		"errorMessage": "400 400 prompt and output exceed capacity minus 16 reserved tokens\n" +
+			"raw-http-request=/home/x/http-400.json",
+	}}
+
+	b.handleMessageStart(s, assistant)
+	b.handleMessageEnd(s, assistant)
+	b.handleAgentEnd(s, map[string]interface{}{})
+
+	res := <-s.turnDone
+	want := "✘ Ошибка модели: prompt and output exceed capacity minus 16 reserved tokens"
+	if res.text != want {
+		t.Fatalf("turn result = %q, want %q", res.text, want)
+	}
+	if s.turnError != "" {
+		t.Fatalf("turnError not cleared after turn: %q", s.turnError)
+	}
+}
+
+func TestErrorWithTextKeepsText(t *testing.T) {
+	b := &Bridge{}
+	var delivered []string
+	b.SetTextCallback(func(peerID int64, text string) error {
+		delivered = append(delivered, text)
+		return nil
+	})
+	s := &peerSession{
+		bridge:     b,
+		turnActive: true,
+		peerID:     2000000001,
+		turnDone:   make(chan turnResult, 1),
+	}
+	b.handleMessageStart(s, map[string]interface{}{"message": map[string]interface{}{"role": "assistant"}})
+	b.handleMessageEnd(s, map[string]interface{}{"message": map[string]interface{}{
+		"role": "assistant",
+		"content": []interface{}{
+			map[string]interface{}{"type": "text", "text": "частичный ответ"},
+		},
+		"stopReason":   "error",
+		"errorStatus":  float64(500),
+		"errorMessage": "500 внутренняя ошибка",
+	}})
+	b.handleAgentEnd(s, map[string]interface{}{})
+
+	if len(delivered) != 1 || delivered[0] != "частичный ответ" {
+		t.Fatalf("delivered = %#v, want partial text", delivered)
+	}
+	res := <-s.turnDone
+	if res.text != "" {
+		t.Fatalf("turn result = %q, want empty (text already delivered)", res.text)
+	}
+}

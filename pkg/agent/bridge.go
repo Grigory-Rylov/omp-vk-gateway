@@ -643,6 +643,7 @@ func (b *Bridge) ProcessMessage(ctx context.Context, message string, peerID int6
 	s.turnText.Reset()
 	s.turnStreamText.Reset()
 	s.turnThinking.Reset()
+	s.turnError = ""
 	s.lastSentText = ""
 	s.resetSubagentStateLocked()
 	s.lastPrompt = message
