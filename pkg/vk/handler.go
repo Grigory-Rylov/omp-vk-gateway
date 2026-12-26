@@ -128,6 +128,15 @@ type BotHandler struct {
 	log            *logger.Logger
 	mainPeerID     int64
 	thinkingPeerID int64
+	servicePeerID  int64
+
+	// Multi-instance mode: every agent chat of the bot's community gets its
+	// own omp session with its paired reasoning chat. When enabled,
+	// mainPeerID/thinkingPeerID are not used for routing.
+	multiInstance  bool
+	instances      []Instance
+	instanceByChat map[int64]Instance
+	instanceByID   map[int]Instance
 	defaultWorkdir string
 	attachmentsDir string
 	agentNames     map[string]bool
@@ -158,9 +167,17 @@ type BotHandler struct {
 	pinMu        sync.Mutex
 	pinnedTasks  map[int64]map[string]int64
 	pinStateFile string
+
+	seenMu         sync.Mutex
+	seenMessageIDs map[string]bool
+	seenOrder      []string
 }
 
 const maxConcurrentHandlers = 10
+
+var historyPollInterval = 5 * time.Second
+
+const historyPollErrorBackoff = 15 * time.Second
 
 // NewBotHandler creates a handler. defaultWorkdir is the working directory
 // given to peers on first contact and restored by /n without an argument.
@@ -172,6 +189,7 @@ func NewBotHandler(vkClient *BotClient, backend AgentBackend, log *logger.Logger
 		log:               log,
 		mainPeerID:        mainPeerID,
 		thinkingPeerID:    thinkingPeerID,
+		servicePeerID:     2000000001,
 		defaultWorkdir:    defaultWorkdir,
 		triggers:          sanitizeTriggers(triggers),
 		agentNames:        defaultAgentNames(),
@@ -182,12 +200,46 @@ func NewBotHandler(vkClient *BotClient, backend AgentBackend, log *logger.Logger
 		waitingCounts:     make(map[int64]int),
 		generations:       make(map[int64]uint64),
 		pinnedTasks:       make(map[int64]map[string]int64),
+		seenMessageIDs:    make(map[string]bool),
 		semaphore:         make(chan struct{}, maxConcurrentHandlers),
 		restartSignalFile: ".agent-restart",
 	}
 }
 
 func (h *BotHandler) SetAttachmentsDir(dir string) { h.attachmentsDir = dir }
+func (h *BotHandler) SetServicePeerID(id int64) {
+	if id > 0 {
+		h.servicePeerID = id
+	}
+}
+
+// SetInstances enables multi-instance mode: every chat peer gets its own
+// agent session, its reasoning chat is mirrored to its paired peer, and the
+// service chat routes widget requests by the instance prefix of the widget id.
+func (h *BotHandler) SetInstances(instances []Instance) {
+	h.multiInstance = true
+	h.instances = append([]Instance(nil), instances...)
+	h.instanceByChat = make(map[int64]Instance, len(instances))
+	h.instanceByID = make(map[int]Instance, len(instances))
+	for _, inst := range instances {
+		if inst.PeerID > 0 {
+			h.instanceByChat[inst.PeerID] = inst
+		}
+		if inst.ID > 0 {
+			h.instanceByID[inst.ID] = inst
+		}
+	}
+}
+
+// replyTarget maps a session peer to the chat the reply is delivered to. In
+// multi-instance mode every instance replies to its own chat; the legacy
+// single-instance mode redirects replies to mainPeerID when configured.
+func (h *BotHandler) replyTarget(peerID int64) int64 {
+	if !h.multiInstance && h.mainPeerID > 0 {
+		return h.mainPeerID
+	}
+	return peerID
+}
 func (h *BotHandler) SetRestartSignalFile(name string) {
 	if name != "" {
 		h.restartSignalFile = name
@@ -332,10 +384,7 @@ func (h *BotHandler) SendTurnResult(peerID int64, text string) {
 }
 
 func (h *BotHandler) sendTurnResult(peerID int64, text string) {
-	target := peerID
-	if h.mainPeerID > 0 {
-		target = h.mainPeerID
-	}
+	target := h.replyTarget(peerID)
 	kb := h.popPendingKeyboard(peerID)
 	if kb != nil {
 		if _, err := h.vkClient.SendMessageWithKeyboard(target, text, kb); err == nil {
@@ -355,10 +404,7 @@ func (h *BotHandler) sendReply(peerID int64, text string) {
 	if text == "" {
 		return
 	}
-	target := peerID
-	if h.mainPeerID > 0 {
-		target = h.mainPeerID
-	}
+	target := h.replyTarget(peerID)
 	if _, err := h.vkClient.SendMessage(target, text); err != nil && h.log != nil {
 		h.log.ErrorLogf("Failed to send reply to peer %d: %v", target, err)
 	}
@@ -922,10 +968,7 @@ func (h *BotHandler) handleLogCommand(peerID int64) string {
 		}
 		return fmt.Sprintf("❌ Файлы логов не найдены в: %s", dir)
 	}
-	targetPeer := peerID
-	if h.mainPeerID > 0 {
-		targetPeer = h.mainPeerID
-	}
+	targetPeer := h.replyTarget(peerID)
 	for _, file := range files {
 		if _, err := h.vkClient.UploadAndSendDocument(file, targetPeer, "📋 Логи"); err != nil {
 			if h.log != nil {
@@ -1016,6 +1059,17 @@ func (h *BotHandler) Start(ctx context.Context) error {
 	if h.log != nil {
 		h.log.InfoLog("Starting VK Long Poll bot...")
 	}
+	polled := make(map[int64]bool, len(h.instances)+1)
+	for _, inst := range h.instances {
+		if inst.PeerID <= 0 || polled[inst.PeerID] {
+			continue
+		}
+		polled[inst.PeerID] = true
+		go h.pollPeerHistory(ctx, inst.PeerID)
+	}
+	if h.mainPeerID > 0 && !polled[h.mainPeerID] {
+		go h.pollPeerHistory(ctx, h.mainPeerID)
+	}
 	// lastGoodTs is the highest ts fully consumed from long poll. We always
 	// resume from it after a transport-level disconnect instead of the fresh
 	// ts served by groups.getLongPollServer, so messages posted during the
@@ -1073,6 +1127,109 @@ func sleepCtx(ctx context.Context, d time.Duration) (awoken bool) {
 	}
 }
 
+func (h *BotHandler) pollMainPeerHistory(ctx context.Context) {
+	h.pollPeerHistory(ctx, h.mainPeerID)
+}
+
+// pollPeerHistory polls messages.getHistory for one agent chat. Long poll is
+// shared by all instances (one community token), so a message sent from the
+// mobile client as a community message can be missed there; the per-chat
+// history poller recovers it and markMessageSeen dedupes the overlap.
+func (h *BotHandler) pollPeerHistory(ctx context.Context, peerID int64) {
+	if peerID <= 0 || h.vkClient == nil {
+		return
+	}
+	if h.log != nil {
+		h.log.InfoLogf("Starting history poller for peer %d", peerID)
+	}
+	lastSeen := int64(0)
+	initialized := false
+	for {
+		items, err := h.vkClient.GetHistory(peerID, 20)
+		if err != nil {
+			if h.log != nil {
+				h.log.WarnLogf("History poll for peer %d failed: %v", peerID, err)
+			}
+			if !sleepCtx(ctx, historyPollErrorBackoff) {
+				return
+			}
+			continue
+		}
+		if !initialized {
+			for _, msg := range items {
+				if msg.ID > lastSeen {
+					lastSeen = msg.ID
+				}
+			}
+			initialized = true
+			if !sleepCtx(ctx, historyPollInterval) {
+				return
+			}
+			continue
+		}
+		maxID := lastSeen
+		var fresh []VKMessage
+		for _, msg := range items {
+			if msg.ID > maxID {
+				maxID = msg.ID
+			}
+			if msg.ID > lastSeen {
+				fresh = append(fresh, msg)
+			}
+		}
+		lastSeen = maxID
+		for i := len(fresh) - 1; i >= 0; i-- {
+			msg := fresh[i]
+			if !isUserInputMessage(msg) {
+				continue
+			}
+			h.launchMessageHandler(msg, peerID, nil)
+		}
+		if !sleepCtx(ctx, historyPollInterval) {
+			return
+		}
+	}
+}
+
+func isUserInputMessage(msg VKMessage) bool {
+	if msg.EventID != "" {
+		return true
+	}
+	sender := payloadSender(msg.Payload)
+	if sender == "bot" {
+		return false
+	}
+	if sender == "user" {
+		return true
+	}
+	return msg.FromID > 0
+}
+
+func (h *BotHandler) markMessageSeen(msg VKMessage) bool {
+	if msg.ID == 0 && msg.ConversationMessageID == 0 {
+		return true
+	}
+	key := fmt.Sprintf("%d:%d", msg.PeerID, msg.ID)
+	if msg.ConversationMessageID != 0 {
+		// Stable per-chat id: the same message can arrive with different
+		// global ids from long poll and history, but cmid matches.
+		key = fmt.Sprintf("%d:c%d", msg.PeerID, msg.ConversationMessageID)
+	}
+	h.seenMu.Lock()
+	defer h.seenMu.Unlock()
+	if h.seenMessageIDs[key] {
+		return false
+	}
+	h.seenMessageIDs[key] = true
+	h.seenOrder = append(h.seenOrder, key)
+	if len(h.seenOrder) > 4096 {
+		oldest := h.seenOrder[0]
+		h.seenOrder = h.seenOrder[1:]
+		delete(h.seenMessageIDs, oldest)
+	}
+	return true
+}
+
 // runLongPoll polls until a fatal condition (transport failure that survived
 // retries, or context cancellation). It returns the error, if any, plus the
 // newest ts it confirmed with the server so the caller can resume exactly
@@ -1109,17 +1266,38 @@ func (h *BotHandler) runLongPoll(ctx context.Context, server, key string, ts int
 			ts = newTs
 			fullMsgMap := h.fetchFullMessages(messages)
 			for _, msg := range messages {
-				if h.thinkingPeerID > 0 && msg.PeerID == h.thinkingPeerID {
-					continue
-				}
-				replyPeerID := msg.PeerID
-				if h.mainPeerID > 0 {
-					replyPeerID = h.mainPeerID
-				}
-				h.launchMessageHandler(msg, replyPeerID, fullMsgMap)
+				h.dispatchUpdate(msg, fullMsgMap)
 			}
 		}
 	}
+}
+
+// dispatchUpdate routes one long-poll update. The service chat is handled as
+// the widget channel; in multi-instance mode only the registered agent chats
+// are dispatched (reasoning and unknown chats are ignored); the legacy
+// single-instance mode keeps mainPeerID/thinkingPeerID filtering.
+func (h *BotHandler) dispatchUpdate(msg VKMessage, fullMsgMap map[int64]VKMessage) {
+	if h.servicePeerID > 0 && msg.PeerID == h.servicePeerID {
+		h.launchWidgetHandler(msg)
+		return
+	}
+	if h.multiInstance {
+		if _, ok := h.instanceByChat[msg.PeerID]; ok {
+			h.launchMessageHandler(msg, msg.PeerID, fullMsgMap)
+		}
+		return
+	}
+	if h.thinkingPeerID > 0 && msg.PeerID == h.thinkingPeerID {
+		return
+	}
+	if h.mainPeerID > 0 && msg.PeerID != h.mainPeerID {
+		return
+	}
+	replyPeerID := msg.PeerID
+	if h.mainPeerID > 0 {
+		replyPeerID = h.mainPeerID
+	}
+	h.launchMessageHandler(msg, replyPeerID, fullMsgMap)
 }
 
 func (h *BotHandler) fetchFullMessages(messages []VKMessage) map[int64]VKMessage {
@@ -1189,11 +1367,97 @@ func (h *BotHandler) handleIncomingMessage(
 	}
 }
 
+func (h *BotHandler) launchWidgetHandler(msg VKMessage) {
+	if !isUserInputMessage(msg) {
+		return
+	}
+	if !h.markMessageSeen(msg) {
+		return
+	}
+	go func() {
+		select {
+		case h.semaphore <- struct{}{}:
+			defer func() { <-h.semaphore }()
+			h.handleWidgetMessage(msg)
+		default:
+			if h.log != nil {
+				h.log.WarnLogf("Dropping widget message from peer %d: max concurrent handlers (%d) reached", msg.PeerID, maxConcurrentHandlers)
+			}
+		}
+	}()
+}
+
+func (h *BotHandler) handleWidgetMessage(msg VKMessage) {
+	wm, err := ParseWidgetMessage(msg.Text)
+	if err != nil {
+		logger.DebugToFile("[widget] ignore peer %d message: %v", msg.PeerID, err)
+		return
+	}
+	if wm.T != WidgetTypeQuery {
+		return
+	}
+	instID := WidgetInstance(wm.I)
+	var chatPeer int64
+	if h.multiInstance {
+		inst, ok := h.instanceByID[instID]
+		if !ok {
+			return
+		}
+		chatPeer = inst.PeerID
+	} else {
+		chatPeer = h.mainPeerID
+	}
+	if chatPeer <= 0 || h.backend == nil || h.vkClient == nil {
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	prompt := fmt.Sprintf("Widget request %s: %s", wm.I, string(wm.D))
+	var reply string
+	if silent, ok := h.backend.(interface {
+		ProcessMessageSilent(context.Context, string, int64) (string, error)
+	}); ok {
+		reply, err = silent.ProcessMessageSilent(ctx, prompt, chatPeer)
+	} else {
+		reply, err = h.backend.ProcessMessage(ctx, prompt, chatPeer)
+	}
+
+	answer := WidgetMessage{I: wm.I, T: WidgetTypeAnswer, Q: wm.Q}
+	if err != nil {
+		answer.T = WidgetTypeError
+		answer.D = marshalWidgetData(map[string]string{"error": truncateText(err.Error(), 1800, "…")})
+	} else {
+		answer.D = marshalWidgetData(map[string]string{"text": truncateText(reply, 1800, "…")})
+	}
+	text, marshalErr := answer.JSON()
+	if marshalErr != nil {
+		if h.log != nil {
+			h.log.ErrorLogf("Failed to encode widget answer: %v", marshalErr)
+		}
+		return
+	}
+	if _, sendErr := h.vkClient.SendMessageSingle(h.servicePeerID, text); sendErr != nil && h.log != nil {
+		h.log.ErrorLogf("Failed to send widget answer to peer %d: %v", h.servicePeerID, sendErr)
+	}
+}
+
+func marshalWidgetData(value interface{}) json.RawMessage {
+	data, err := json.Marshal(value)
+	if err != nil {
+		return json.RawMessage(`{}`)
+	}
+	return data
+}
+
 func (h *BotHandler) launchMessageHandler(
 	msg VKMessage,
 	replyPeerID int64,
 	fullMsgMap map[int64]VKMessage,
 ) {
+	if !h.markMessageSeen(msg) {
+		return
+	}
 	go func() {
 		select {
 		case h.semaphore <- struct{}{}:

@@ -1,5 +1,7 @@
 # configs with tokens
 config.json
+config.local.json
+config.local.json.bak*
 config.json.bak*
 ref-config.json
 

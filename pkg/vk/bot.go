@@ -63,6 +63,11 @@ type DownloadedAttachment struct {
 	Filename string
 }
 
+const (
+	BotSenderPayload  = `{"sender":"bot"}`
+	UserSenderPayload = `{"sender":"user"}`
+)
+
 type VKMessage struct {
 	ID                    int64          `json:"id"`
 	PeerID                int64          `json:"peer_id"`
@@ -425,31 +430,20 @@ type lpUpdate struct {
 	GroupID int64                  `json:"group_id"`
 }
 
-func parseMessageNewUpdate(object map[string]interface{}) VKMessage {
-	rawObjDump, _ := json.Marshal(object)
-	logger.DebugToFile("[parseMessageNewUpdate] OBJECT DUMP: %s", string(rawObjDump))
-
-	raw, ok := object["message"].(map[string]interface{})
-	if !ok {
-		return VKMessage{}
+func parseMessageObject(raw map[string]interface{}) VKMessage {
+	fromID := toInt64(raw["from_id"])
+	if fromID == 0 {
+		// Long-poll message_new carries the sender in "from", not "from_id".
+		fromID = toInt64(raw["from"])
 	}
-
-	if out, ok := raw["out"].(float64); ok && int(out) == 1 {
-		return VKMessage{}
-	}
-
-	id := toInt64(raw["id"])
-	if id == 0 {
-		id = toInt64(object["message_id"])
-	}
-
 	msg := VKMessage{
-		ID:                    id,
+		ID:                    toInt64(raw["id"]),
 		PeerID:                toInt64(raw["peer_id"]),
-		FromID:                toInt64(raw["from_id"]),
+		FromID:                fromID,
 		Date:                  toInt64(raw["date"]),
 		Text:                  toString(raw["text"]),
 		ConversationMessageID: toInt64(raw["conversation_message_id"]),
+		Payload:               extractPayload(raw),
 	}
 
 	if atts, ok := raw["attachments"].([]interface{}); ok {
@@ -467,16 +461,32 @@ func parseMessageNewUpdate(object map[string]interface{}) VKMessage {
 	return msg
 }
 
-func parseMessageEventUpdate(object map[string]interface{}) VKMessage {
-	var payloadStr string
-	switch p := object["payload"].(type) {
-	case string:
-		payloadStr = p
-	case map[string]interface{}:
-		if b, err := json.Marshal(p); err == nil {
-			payloadStr = string(b)
-		}
+func parseMessageNewUpdate(object map[string]interface{}) VKMessage {
+	rawObjDump, _ := json.Marshal(object)
+	logger.DebugToFile("[parseMessageNewUpdate] OBJECT DUMP: %s", string(rawObjDump))
+
+	raw, ok := object["message"].(map[string]interface{})
+	if !ok {
+		return VKMessage{}
 	}
+
+	msg := parseMessageObject(raw)
+	if msg.ID == 0 {
+		msg.ID = toInt64(object["message_id"])
+	}
+	sender := payloadSender(msg.Payload)
+	if sender == "bot" {
+		return VKMessage{}
+	}
+	if out, ok := raw["out"].(float64); ok && int(out) == 1 && sender != "user" {
+		return VKMessage{}
+	}
+
+	return msg
+}
+
+func parseMessageEventUpdate(object map[string]interface{}) VKMessage {
+	payloadStr := extractPayload(object)
 
 	return VKMessage{
 		ID:      int64(time.Now().UnixNano()),
@@ -486,6 +496,31 @@ func parseMessageEventUpdate(object map[string]interface{}) VKMessage {
 		Payload: payloadStr,
 		EventID: toString(object["event_id"]),
 	}
+}
+
+func extractPayload(obj map[string]interface{}) string {
+	switch p := obj["payload"].(type) {
+	case string:
+		return p
+	case map[string]interface{}:
+		if b, err := json.Marshal(p); err == nil {
+			return string(b)
+		}
+	}
+	return ""
+}
+
+func payloadSender(payload string) string {
+	if payload == "" {
+		return ""
+	}
+	var parsed struct {
+		Sender string `json:"sender"`
+	}
+	if err := json.Unmarshal([]byte(payload), &parsed); err != nil {
+		return ""
+	}
+	return parsed.Sender
 }
 
 func toInt64(v interface{}) int64 {
@@ -560,6 +595,11 @@ func (c *BotClient) SendMessage(peerID int64, text string) (int64, error) {
 	return c.sendSingleMessage(peerID, text, "", nil)
 }
 
+// SendMessageSingle sends one protocol message without splitting it into parts.
+func (c *BotClient) SendMessageSingle(peerID int64, text string) (int64, error) {
+	return c.sendSingleMessage(peerID, text, "", nil)
+}
+
 func (c *BotClient) SendMessageWithKeyboard(peerID int64, text string, keyboard map[string]interface{}) (int64, error) {
 	return c.sendSingleMessage(peerID, text, "", keyboard)
 }
@@ -585,6 +625,7 @@ func (c *BotClient) sendSingleMessage(peerID int64, text, attachment string, key
 	if attachment != "" {
 		params["attachment"] = attachment
 	}
+	params["payload"] = BotSenderPayload
 	if keyboard != nil {
 		kbJSON, _ := json.Marshal(keyboard)
 		params["keyboard"] = string(kbJSON)
@@ -662,6 +703,35 @@ func (c *BotClient) SendMessageEventAnswer(eventID string, userID, peerID int64,
 
 	_, err := c.doRequestPOST("messages.sendMessageEventAnswer", params)
 	return err
+}
+
+func (c *BotClient) GetHistory(peerID int64, count int) ([]VKMessage, error) {
+	params := map[string]interface{}{
+		"peer_id": peerID,
+		"count":   count,
+	}
+	responseBody, err := c.doRequestGET("messages.getHistory", params)
+	if err != nil {
+		return nil, err
+	}
+
+	var response struct {
+		Response struct {
+			Items []map[string]interface{} `json:"items"`
+		} `json:"response"`
+	}
+	if err := json.Unmarshal(responseBody, &response); err != nil {
+		return nil, fmt.Errorf("failed to parse messages.getHistory: %w", err)
+	}
+
+	result := make([]VKMessage, 0, len(response.Response.Items))
+	for _, raw := range response.Response.Items {
+		msg := parseMessageObject(raw)
+		if msg.ID != 0 {
+			result = append(result, msg)
+		}
+	}
+	return result, nil
 }
 
 func (c *BotClient) GetMessagesByID(messageIDs []int64) ([]VKMessage, error) {

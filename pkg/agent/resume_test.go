@@ -139,6 +139,58 @@ func readPeerState(t *testing.T, s *peerSession) peerState {
 	return st
 }
 
+// TestSetSessionDirCreatesStorageDir checks the per-instance fresh-session
+// isolation directory: it is created and returned for spawns without a resume
+// target.
+func TestSetSessionDirCreatesStorageDir(t *testing.T) {
+	b := NewBridge([]string{"omp", "--mode", "rpc"}, nil, nil)
+	dir := filepath.Join(t.TempDir(), "sessions")
+	b.SetSessionDir(dir)
+	if got := b.sessionDirValue(); got != dir {
+		t.Fatalf("sessionDir = %q, want %q", got, dir)
+	}
+	if fi, err := os.Stat(dir); err != nil || !fi.IsDir() {
+		t.Fatalf("session dir not created: %v", err)
+	}
+}
+
+// TestResumePeersIgnoresStalePointerToAnotherPeersState checks that an old
+// active-<peerID>.json pointing at the default session does not resurrect the
+// default session under the wrong peer: only the state file's owner resumes it.
+func TestResumePeersIgnoresStalePointerToAnotherPeersState(t *testing.T) {
+	s := newTestSession(t, 12)
+	dir := t.TempDir()
+	s.bridge.SetStateDir(dir)
+
+	st := peerState{PeerID: 2000000002, SessionID: "sess-2", SessionFile: "/x/y.jsonl"}
+	data, _ := json.Marshal(st)
+	if err := os.WriteFile(filepath.Join(dir, "agent-state.json"), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "active-2000000001.json"), []byte(`{"alias":""}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	s.bridge.ResumePeers()
+
+	s.bridge.mu.Lock()
+	_, stale := s.bridge.peers[2000000001]
+	owner := s.bridge.peers[2000000002]
+	s.bridge.mu.Unlock()
+	if stale {
+		t.Fatal("stale pointer must not seed peer 2000000001")
+	}
+	if owner == nil {
+		t.Fatal("owner peer 2000000002 must be seeded from the default state file")
+	}
+	owner.mu.Lock()
+	gotFile := owner.resumeSessionFile
+	owner.mu.Unlock()
+	if gotFile != st.SessionFile {
+		t.Fatalf("owner resume file = %q, want %q", gotFile, st.SessionFile)
+	}
+}
+
 // TestResumePeersRerunsInFlightTurn checks that a persisted in-flight normal
 // turn (lastPrompt) survives a restart (state restoration) and is cleared on
 // settle (deliverTurnLocked re-persists the empty value). The test bridge has

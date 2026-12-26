@@ -19,6 +19,7 @@ type sentMessage struct {
 	peerID   int64
 	message  string
 	keyboard string
+	payload  string
 }
 
 type stubVK struct {
@@ -28,10 +29,10 @@ type stubVK struct {
 	lpCalls   int
 }
 
-func (s *stubVK) recordSent(peerID int64, message, keyboard string) {
+func (s *stubVK) recordSent(peerID int64, message, keyboard, payload string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.sent = append(s.sent, sentMessage{peerID: peerID, message: message, keyboard: keyboard})
+	s.sent = append(s.sent, sentMessage{peerID: peerID, message: message, keyboard: keyboard, payload: payload})
 }
 
 func (s *stubVK) recordEventAnswer(eventID string) {
@@ -68,10 +69,16 @@ func newStubVK(t *testing.T) (*httptest.Server, *stubVK, string) {
 			fmt.Fprintf(w, `{"response":{"server":"%s","key":"key1","ts":"7"}}`, lpURL)
 		case strings.Contains(p, "messages.send"):
 			r.ParseForm()
-			s.recordSent(parseID(r.Form.Get("peer_id")), r.Form.Get("message"), r.Form.Get("keyboard"))
+			s.recordSent(parseID(r.Form.Get("peer_id")), r.Form.Get("message"), r.Form.Get("keyboard"), r.Form.Get("payload"))
 			fmt.Fprint(w, `{"response":999}`)
 		case strings.Contains(p, "messages.getById"):
 			fmt.Fprint(w, `{"response":{"items":[{"id":501,"peer_id":1001,"text":"full text"}]}}`)
+		case strings.Contains(p, "messages.getHistory"):
+			fmt.Fprint(w, `{"response":{"items":[`+
+				`{"id":601,"peer_id":2000000003,"from_id":-222,"date":10,"out":1,"text":"app","payload":"{\"sender\":\"user\"}"},`+
+				`{"id":602,"peer_id":2000000003,"from_id":-222,"date":11,"out":1,"text":"bot","payload":"{\"sender\":\"bot\"}"},`+
+				`{"id":603,"peer_id":2000000003,"from_id":1001,"date":12,"out":0,"text":"web"}`+
+				`]}}`)
 		default:
 			fmt.Fprint(w, `{"response":1}`)
 		}
@@ -90,6 +97,8 @@ func newStubVK(t *testing.T) (*httptest.Server, *stubVK, string) {
 			fmt.Fprint(w, `{"ts":"8","failed":0,"updates":[`+
 				`{"type":"message_new","group_id":222,"object":{"client_id":1,"message":{"id":501,"peer_id":1001,"from_id":1001,"date":1,"out":0,"text":"привет","attachments":[{"type":"photo","photo":{"id":9,"owner_id":3}}]}}},`+
 				`{"type":"message_new","group_id":222,"object":{"client_id":2,"message":{"id":502,"peer_id":1001,"from_id":222,"date":2,"out":1,"text":"своё эхо"}}},`+
+				`{"type":"message_new","group_id":222,"object":{"client_id":3,"message":{"id":503,"peer_id":2000000003,"from_id":-222,"date":3,"out":1,"text":"из приложения","payload":"{\"sender\":\"user\"}"}}},`+
+				`{"type":"message_new","group_id":222,"object":{"client_id":4,"message":{"id":504,"peer_id":2000000003,"from_id":-222,"date":4,"out":1,"text":"ответ бота","payload":"{\"sender\":\"bot\"}"}}},`+
 				`{"type":"message_event","group_id":222,"object":{"peer_id":1001,"user_id":1001,"event_id":"ev-1","payload":"{\"command\":\"model_switch\",\"ref\":\"ollama/llama\"}"}}`+
 				`]}`)
 			return
@@ -145,8 +154,8 @@ func TestVKClientFlow(t *testing.T) {
 	if newTs != 8 {
 		t.Fatalf("ts not advanced: %d", newTs)
 	}
-	if len(msgs) != 2 {
-		t.Fatalf("expected 2 messages, got %d: %+v", len(msgs), msgs)
+	if len(msgs) != 3 {
+		t.Fatalf("expected 3 messages, got %d: %+v", len(msgs), msgs)
 	}
 	m := msgs[0]
 	if m.ID != 501 || m.PeerID != 1001 || m.FromID != 1001 || m.Text != "привет" {
@@ -155,14 +164,19 @@ func TestVKClientFlow(t *testing.T) {
 	if len(m.Attachments) != 1 {
 		t.Fatalf("expected 1 attachment, got %d", len(m.Attachments))
 	}
-	// Self-echo guard: a message_new with out=1 (a message the bot itself
-	// sent) must never reach the handler.
+	// Self-echo guard: a message_new with out=1 and no user payload (a
+	// message the bot itself sent) must never reach the handler.
 	for _, m := range msgs {
-		if m.ID == 502 || m.Text == "своё эхо" {
-			t.Fatalf("own message (out=1) leaked into CheckUpdates: %+v", msgs)
+		if m.ID == 502 || m.ID == 504 || m.Text == "своё эхо" || m.Text == "ответ бота" {
+			t.Fatalf("own message leaked into CheckUpdates: %+v", msgs)
 		}
 	}
-	ev := msgs[1]
+	// A community message carrying payload sender=user is an app user turn.
+	appMsg := msgs[1]
+	if appMsg.ID != 503 || appMsg.PeerID != 2000000003 || appMsg.FromID != -222 || appMsg.Text != "из приложения" || appMsg.Payload != UserSenderPayload {
+		t.Fatalf("bad app user message parse: %+v", appMsg)
+	}
+	ev := msgs[2]
 	if ev.EventID != "ev-1" || !strings.Contains(ev.Payload, "model_switch") {
 		t.Fatalf("bad message_event parse: %+v", ev)
 	}
@@ -178,6 +192,12 @@ func TestVKClientFlow(t *testing.T) {
 	}
 	if n := stub.countSent(); n != 1 {
 		t.Fatalf("expected 1 sent message, got %d", n)
+	}
+	stub.mu.Lock()
+	sentPayload := stub.sent[0].payload
+	stub.mu.Unlock()
+	if sentPayload != BotSenderPayload {
+		t.Fatalf("sent payload = %q, want %q", sentPayload, BotSenderPayload)
 	}
 
 	// 5. long message -> chunked with [i/n] prefixes
@@ -207,5 +227,52 @@ func TestVKClientFlow(t *testing.T) {
 	}
 	if len(items) != 1 || items[0].Text != "full text" {
 		t.Fatalf("bad GetMessagesByID parse: %+v", items)
+	}
+
+	// 8. GetHistory parses payload and preserves direction metadata
+	history, err := c.GetHistory(2000000003, 10)
+	if err != nil {
+		t.Fatalf("GetHistory: %v", err)
+	}
+	if len(history) != 3 {
+		t.Fatalf("expected 3 history items, got %d: %+v", len(history), history)
+	}
+	if history[0].ID != 601 || history[0].Payload != UserSenderPayload || history[0].Text != "app" {
+		t.Fatalf("bad history item parse: %+v", history[0])
+	}
+	if history[1].Payload != BotSenderPayload {
+		t.Fatalf("bot payload not parsed: %+v", history[1])
+	}
+	if history[2].FromID != 1001 || history[2].Payload != "" {
+		t.Fatalf("web user message parse: %+v", history[2])
+	}
+}
+
+func TestIsUserInputMessage(t *testing.T) {
+	cases := []struct {
+		name string
+		msg  VKMessage
+		want bool
+	}{
+		{"app user payload", VKMessage{FromID: -222, Payload: UserSenderPayload}, true},
+		{"bot payload", VKMessage{FromID: -222, Payload: BotSenderPayload}, false},
+		{"web user", VKMessage{FromID: 1001}, true},
+		{"community no payload", VKMessage{FromID: -222}, false},
+	}
+	for _, tc := range cases {
+		if got := isUserInputMessage(tc.msg); got != tc.want {
+			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestMarkMessageSeenDeduplicates(t *testing.T) {
+	h := NewBotHandler(nil, nil, nil, 0, 0, "", nil)
+	msg := VKMessage{PeerID: 2000000003, ID: 601}
+	if !h.markMessageSeen(msg) {
+		t.Fatal("first delivery must be accepted")
+	}
+	if h.markMessageSeen(msg) {
+		t.Fatal("duplicate delivery must be rejected")
 	}
 }

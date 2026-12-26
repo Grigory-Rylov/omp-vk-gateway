@@ -51,6 +51,7 @@ type Bridge struct {
 	agentCmd       []string
 	extraArgs      []string
 	stateDir       string // per-peer state files for restart survival
+	sessionDir     string // default oh-my-pi session storage dir for fresh spawns
 	log            *logger.Logger
 	thinker        func(peerID int64, line string) error
 	textSink       func(peerID int64, text string) error
@@ -108,6 +109,29 @@ func (b *Bridge) SetStateDir(dir string) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		b.log.WarnLogf("agent state dir %q: %v", dir, err)
 	}
+}
+
+// SetSessionDir sets the default oh-my-pi session storage directory for
+// spawns that have no --resume target. It isolates each instance's fresh
+// sessions: without it oh-my-pi attaches a no-resume spawn to the newest
+// session of the working directory, so several instances sharing a workdir
+// would silently share one conversation.
+func (b *Bridge) SetSessionDir(dir string) {
+	b.mu.Lock()
+	b.sessionDir = dir
+	b.mu.Unlock()
+	if dir == "" {
+		return
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		b.log.WarnLogf("agent session dir %q: %v", dir, err)
+	}
+}
+
+func (b *Bridge) sessionDirValue() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.sessionDir
 }
 
 // stateFileLocked resolves a state file name (agent-state.json for the
@@ -248,7 +272,6 @@ func (b *Bridge) ResumePeers() {
 		if !ok {
 			continue
 		}
-		seeded[peerID] = true
 		st, found := loadStateFile(filepath.Join(dir, stateFileName(alias)))
 		if !found && alias == "" {
 			// The default session may still sit in this peer's legacy file.
@@ -257,12 +280,23 @@ func (b *Bridge) ResumePeers() {
 			}
 		}
 		if !found {
+			seeded[peerID] = true
 			if b.log != nil {
 				b.log.WarnLogf("resume peer %d: session %s not found; starting fresh", peerID, sessionLabel(alias))
 			}
 			b.resumePeer(peerID, alias, peerState{}, hasCmd)
 			continue
 		}
+		// A stale pointer from an old peer must not resurrect another
+		// peer's session: the state file records its owner, and only that
+		// peer resumes it (the default file is picked up in pass 2).
+		if st.PeerID != 0 && st.PeerID != peerID {
+			if b.log != nil {
+				b.log.WarnLogf("resume peer %d: active pointer %q names a session of peer %d; skipping", peerID, sessionLabel(alias), st.PeerID)
+			}
+			continue
+		}
+		seeded[peerID] = true
 		b.resumePeer(peerID, alias, st, hasCmd)
 	}
 
@@ -412,6 +446,12 @@ func (b *Bridge) SetTextCallback(fn func(peerID int64, text string) error) {
 
 func (b *Bridge) deliverAssistantText(s *peerSession, text string) {
 	if text == "" {
+		return
+	}
+	s.mu.Lock()
+	suppressed := s.suppressOutput
+	s.mu.Unlock()
+	if suppressed {
 		return
 	}
 	b.mu.Lock()
@@ -619,6 +659,26 @@ func (b *Bridge) CloseAll() {
 	}
 }
 
+// ProcessMessageSilent runs one turn without delivering assistant text or
+// thinking lines to the normal VK sinks. Widget requests use it so their
+// answer goes only to the widget service chat.
+func (b *Bridge) ProcessMessageSilent(ctx context.Context, message string, peerID int64) (string, error) {
+	s := b.session(peerID)
+	s.mu.Lock()
+	if s.turnActive {
+		s.mu.Unlock()
+		return "", fmt.Errorf("agent is busy with another turn")
+	}
+	s.suppressOutput = true
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.suppressOutput = false
+		s.mu.Unlock()
+	}()
+	return b.ProcessMessage(ctx, message, peerID)
+}
+
 // ProcessMessage runs one turn for the peer and blocks until it terminates.
 // The returned string is the final assistant text (may be empty, e.g. after
 // an abort or a local-only command). vk.ErrSessionReset is returned when the
@@ -645,6 +705,8 @@ func (b *Bridge) ProcessMessage(ctx context.Context, message string, peerID int6
 	s.turnThinking.Reset()
 	s.turnError = ""
 	s.lastSentText = ""
+	s.steerPending = false
+	s.steerAnswer = false
 	s.resetSubagentStateLocked()
 	s.lastPrompt = message
 	b.persistStateLocked(s)
@@ -742,7 +804,13 @@ func (b *Bridge) steer(s *peerSession, message string) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	return b.sendCommand(s, proc, ctx, "steer", map[string]interface{}{"message": message})
+	if err := b.sendCommand(s, proc, ctx, "steer", map[string]interface{}{"message": message}); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.steerPending = true
+	s.mu.Unlock()
+	return nil
 }
 
 // prompt sends a "prompt" command and records the immediate ack.

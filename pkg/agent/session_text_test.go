@@ -77,6 +77,40 @@ func TestCompletedAssistantTextIsDeliveredImmediately(t *testing.T) {
 	}
 }
 
+func TestSteeredAssistantTextIsDeliveredEvenWithToolCall(t *testing.T) {
+	b := &Bridge{}
+	var delivered []string
+	b.SetTextCallback(func(peerID int64, text string) error {
+		delivered = append(delivered, text)
+		return nil
+	})
+	s := &peerSession{turnActive: true, peerID: 2000000001}
+	assistant := func(content ...interface{}) map[string]interface{} {
+		return map[string]interface{}{"message": map[string]interface{}{
+			"role":    "assistant",
+			"content": content,
+		}}
+	}
+	toolCall := map[string]interface{}{"type": "toolCall", "name": "bash"}
+
+	s.steerPending = true
+	b.handleMessageStart(s, assistant())
+	b.handleMessageEnd(s, assistant(map[string]interface{}{"type": "text", "text": "2 + 2 = 4"}, toolCall))
+	if len(delivered) != 1 || delivered[0] != "2 + 2 = 4" {
+		t.Fatalf("steered reply not delivered: %#v", delivered)
+	}
+	if s.steerPending {
+		t.Fatalf("steerPending not cleared after delivery")
+	}
+
+	// The steer flag is consumed: a later intermediate narration stays hidden.
+	b.handleMessageStart(s, assistant())
+	b.handleMessageEnd(s, assistant(map[string]interface{}{"type": "text", "text": "проверяю логи"}, toolCall))
+	if len(delivered) != 1 {
+		t.Fatalf("intermediate narration leaked after steer reply: %#v", delivered)
+	}
+}
+
 func TestIntermediateAssistantTextIsNotDelivered(t *testing.T) {
 	b := &Bridge{}
 	var delivered []string

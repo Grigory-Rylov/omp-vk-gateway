@@ -34,6 +34,7 @@ type peerSession struct {
 	model          string
 	turnActive     bool
 	turnAborted    bool
+	suppressOutput bool
 	turnText       strings.Builder
 	turnStreamText strings.Builder
 	turnThinking   strings.Builder
@@ -41,8 +42,13 @@ type peerSession struct {
 	// with stopReason "error" (e.g. the model endpoint returned HTTP 400).
 	// A turn that produced no text because of an error is reported as that
 	// error, never as the "Готово" completion placeholder.
-	turnError      string
-	lastSentText   string
+	turnError    string
+	lastSentText string
+	// steerPending is set when a message is steered into the running turn;
+	// steerAnswer marks the next assistant message as the reply to it, so its
+	// text is delivered even when it also carries tool calls.
+	steerPending   bool
+	steerAnswer    bool
 	turnDone       chan turnResult
 	resetCh        chan struct{}
 	resetRequested bool
@@ -165,10 +171,16 @@ func (s *peerSession) startProcessLocked() {
 	if sessionDir != "" {
 		s.freshSessionDir = ""
 	}
+	if resume == "" && sessionDir == "" {
+		// Fresh spawn: keep it in this instance's own session storage so
+		// oh-my-pi's newest-session lookup cannot attach it to another
+		// instance's conversation in the shared workdir.
+		sessionDir = b.sessionDirValue()
+	}
 	extra := b.extraArgs
 	if sessionDir != "" {
 		extra = append(append([]string{}, b.extraArgs...), "--session-dir", sessionDir)
-		s.debugf("reset respawn: isolated --session-dir %s", sessionDir)
+		s.debugf("isolated --session-dir %s (resume %q)", sessionDir, resume)
 	}
 	go func() {
 		if err := proc.spawn(wd, resume, b.agentCmd, extra); err != nil {
@@ -595,6 +607,7 @@ func (b *Bridge) handleMessageStart(s *peerSession, frame map[string]interface{}
 		s.turnStreamText.Reset()
 		s.turnThinking.Reset()
 		s.turnError = ""
+		s.steerAnswer = s.steerPending
 	}
 	s.mu.Unlock()
 }
@@ -632,9 +645,13 @@ func (b *Bridge) handleMessageEnd(s *peerSession, frame map[string]interface{}) 
 			s.turnText.Reset()
 			s.turnText.WriteString(text)
 		}
-		if text != "" && !intermediate {
+		if text != "" && (!intermediate || s.steerAnswer) {
 			s.lastSentText = text
 			delivered = true
+			if s.steerAnswer {
+				s.steerPending = false
+				s.steerAnswer = false
+			}
 		}
 		thinking = s.turnThinking.String()
 		s.turnThinking.Reset()
@@ -717,6 +734,12 @@ func (b *Bridge) mirrorToolStart(s *peerSession, frame map[string]interface{}) {
 }
 
 func (b *Bridge) mirrorLine(s *peerSession, line string) {
+	s.mu.Lock()
+	suppressed := s.suppressOutput
+	s.mu.Unlock()
+	if suppressed {
+		return
+	}
 	b.mu.Lock()
 	thinker := b.thinker
 	b.mu.Unlock()
@@ -819,6 +842,8 @@ func (b *Bridge) handleAgentEnd(s *peerSession, frame map[string]interface{}) {
 	s.turnThinking.Reset()
 	s.turnError = ""
 	s.lastSentText = ""
+	s.steerPending = false
+	s.steerAnswer = false
 
 	if !aborted && looksLikeBadToolCall(text) && s.badToolRetries < maxBadToolRetries {
 		// The model emitted a tool-call attempt as plain text: nothing was
