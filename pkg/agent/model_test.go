@@ -12,10 +12,11 @@ import (
 // coprocess: response registration must happen before write (see request's
 // ordering), otherwise the immediate answer below would be dropped.
 type fakeRPCWriter struct {
-	p     *process
-	t     *testing.T
-	calls []string
-	data  map[string]string
+	p        *process
+	t        *testing.T
+	calls    []string
+	requests []map[string]interface{}
+	data     map[string]string
 }
 
 func (w *fakeRPCWriter) Close() error { return nil }
@@ -28,6 +29,7 @@ func (w *fakeRPCWriter) Write(data []byte) (int, error) {
 	id, _ := req["id"].(string)
 	cmd, _ := req["type"].(string)
 	w.calls = append(w.calls, cmd)
+	w.requests = append(w.requests, req)
 	resp := rpcResponse{ID: id, Command: cmd, Success: true}
 	if raw, ok := w.data[cmd]; ok {
 		resp.Data = []byte(raw)

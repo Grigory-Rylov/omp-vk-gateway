@@ -51,8 +51,10 @@ type Bridge struct {
 	agentCmd       []string
 	extraArgs      []string
 	stateDir       string // per-peer state files for restart survival
+	sessionDir     string // default oh-my-pi session storage dir for fresh spawns
 	log            *logger.Logger
 	thinker        func(peerID int64, line string) error
+	textSink       func(peerID int64, text string) error
 	runAgentResult func(peerID int64, text string) error
 	reRunResult    func(peerID int64, text string) error
 	readyTimeout   time.Duration
@@ -107,6 +109,29 @@ func (b *Bridge) SetStateDir(dir string) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		b.log.WarnLogf("agent state dir %q: %v", dir, err)
 	}
+}
+
+// SetSessionDir sets the default oh-my-pi session storage directory for
+// spawns that have no --resume target. It isolates each instance's fresh
+// sessions: without it oh-my-pi attaches a no-resume spawn to the newest
+// session of the working directory, so several instances sharing a workdir
+// would silently share one conversation.
+func (b *Bridge) SetSessionDir(dir string) {
+	b.mu.Lock()
+	b.sessionDir = dir
+	b.mu.Unlock()
+	if dir == "" {
+		return
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		b.log.WarnLogf("agent session dir %q: %v", dir, err)
+	}
+}
+
+func (b *Bridge) sessionDirValue() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.sessionDir
 }
 
 // stateFileLocked resolves a state file name (agent-state.json for the
@@ -247,7 +272,6 @@ func (b *Bridge) ResumePeers() {
 		if !ok {
 			continue
 		}
-		seeded[peerID] = true
 		st, found := loadStateFile(filepath.Join(dir, stateFileName(alias)))
 		if !found && alias == "" {
 			// The default session may still sit in this peer's legacy file.
@@ -256,12 +280,23 @@ func (b *Bridge) ResumePeers() {
 			}
 		}
 		if !found {
+			seeded[peerID] = true
 			if b.log != nil {
 				b.log.WarnLogf("resume peer %d: session %s not found; starting fresh", peerID, sessionLabel(alias))
 			}
 			b.resumePeer(peerID, alias, peerState{}, hasCmd)
 			continue
 		}
+		// A stale pointer from an old peer must not resurrect another
+		// peer's session: the state file records its owner, and only that
+		// peer resumes it (the default file is picked up in pass 2).
+		if st.PeerID != 0 && st.PeerID != peerID {
+			if b.log != nil {
+				b.log.WarnLogf("resume peer %d: active pointer %q names a session of peer %d; skipping", peerID, sessionLabel(alias), st.PeerID)
+			}
+			continue
+		}
+		seeded[peerID] = true
 		b.resumePeer(peerID, alias, st, hasCmd)
 	}
 
@@ -398,6 +433,36 @@ func (b *Bridge) SetThinkingCallback(fn func(peerID int64, line string) error) {
 	b.mu.Lock()
 	b.thinker = fn
 	b.mu.Unlock()
+}
+
+// SetTextCallback registers the sink (peerID, text) for completed assistant
+// text messages. It delivers each text answer immediately, so a long or
+// steered turn is not silent until a terminal agent_end.
+func (b *Bridge) SetTextCallback(fn func(peerID int64, text string) error) {
+	b.mu.Lock()
+	b.textSink = fn
+	b.mu.Unlock()
+}
+
+func (b *Bridge) deliverAssistantText(s *peerSession, text string) {
+	if text == "" {
+		return
+	}
+	s.mu.Lock()
+	suppressed := s.suppressOutput
+	s.mu.Unlock()
+	if suppressed {
+		return
+	}
+	b.mu.Lock()
+	fn := b.textSink
+	b.mu.Unlock()
+	if fn == nil {
+		return
+	}
+	if err := fn(s.peerID, text); err != nil && b.log != nil {
+		b.log.WarnLogf("Failed to deliver assistant text to peer %d: %v", s.peerID, err)
+	}
 }
 
 // SetSubagentSubscription toggles mirroring of subagent activity (the
@@ -594,6 +659,26 @@ func (b *Bridge) CloseAll() {
 	}
 }
 
+// ProcessMessageSilent runs one turn without delivering assistant text or
+// thinking lines to the normal VK sinks. Widget requests use it so their
+// answer goes only to the widget service chat.
+func (b *Bridge) ProcessMessageSilent(ctx context.Context, message string, peerID int64) (string, error) {
+	s := b.session(peerID)
+	s.mu.Lock()
+	if s.turnActive {
+		s.mu.Unlock()
+		return "", fmt.Errorf("agent is busy with another turn")
+	}
+	s.suppressOutput = true
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.suppressOutput = false
+		s.mu.Unlock()
+	}()
+	return b.ProcessMessage(ctx, message, peerID)
+}
+
 // ProcessMessage runs one turn for the peer and blocks until it terminates.
 // The returned string is the final assistant text (may be empty, e.g. after
 // an abort or a local-only command). vk.ErrSessionReset is returned when the
@@ -616,7 +701,16 @@ func (b *Bridge) ProcessMessage(ctx context.Context, message string, peerID int6
 	s.turnAborted = false
 	s.badToolRetries = 0
 	s.turnText.Reset()
+	s.turnStreamText.Reset()
 	s.turnThinking.Reset()
+	s.turnError = ""
+	s.lastSentText = ""
+	s.steerPending = false
+	s.steerAnswer = false
+	s.goalRun = false
+	s.goalStatus = ""
+	s.goalStartCh = nil
+	s.backgroundTurn = false
 	s.resetSubagentStateLocked()
 	s.lastPrompt = message
 	b.persistStateLocked(s)
@@ -714,7 +808,13 @@ func (b *Bridge) steer(s *peerSession, message string) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	return b.sendCommand(s, proc, ctx, "steer", map[string]interface{}{"message": message})
+	if err := b.sendCommand(s, proc, ctx, "steer", map[string]interface{}{"message": message}); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.steerPending = true
+	s.mu.Unlock()
+	return nil
 }
 
 // prompt sends a "prompt" command and records the immediate ack.
@@ -937,6 +1037,177 @@ func (b *Bridge) setModelOnProcess(ctx context.Context, s *peerSession, proc *pr
 			return fmt.Errorf("%s", resp.Error)
 		}
 		return fmt.Errorf("set_model отклонено агентом")
+	}
+	return nil
+}
+
+// goalStartTimeout bounds how long SetGoal waits for oh-my-pi to schedule the
+// first goal continuation turn itself (goal.continuationModes includes "rpc")
+// before falling back to sending the objective as a normal prompt.
+var goalStartTimeout = 2 * time.Second
+
+func (b *Bridge) waitGoalStart(ctx context.Context, s *peerSession, startCh chan struct{}) bool {
+	select {
+	case <-startCh:
+		s.mu.Lock()
+		if s.goalStartCh == startCh {
+			s.goalStartCh = nil
+		}
+		s.mu.Unlock()
+		return true
+	case <-time.After(goalStartTimeout):
+		s.mu.Lock()
+		if s.goalStartCh == startCh {
+			s.goalStartCh = nil
+		}
+		s.mu.Unlock()
+		return false
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// SetGoal starts goal mode on the peer's session with objective, matching the
+// TUI `/goal <objective>` lifecycle: the goal is journaled, the goal tool is
+// enabled, and goal context is attached to the goal turns. When oh-my-pi is
+// configured to auto-continue goals over RPC, goal create starts the first
+// continuation turn itself and SetGoal keeps a background turn open across
+// continuation turns until the goal finishes or the session settles. Without
+// RPC continuation it sends objective as the first prompt.
+func (b *Bridge) SetGoal(ctx context.Context, peerID int64, objective string) error {
+	objective = strings.TrimSpace(objective)
+	if objective == "" {
+		return fmt.Errorf("цель не указана")
+	}
+	s := b.session(peerID)
+	proc, err := s.waitReady(ctx)
+	if err != nil {
+		return fmt.Errorf("агент-процесс недоступен: %w", err)
+	}
+	if proc.done() {
+		return fmt.Errorf("агент-процесс недоступен")
+	}
+
+	// oh-my-pi allows only one goal at a time: a leftover paused (or
+	// otherwise unfinished) goal makes "create" fail with "Resume or drop
+	// the paused goal before creating another", so drop it first.
+	s.mu.Lock()
+	existingGoalStatus := s.goalStatus
+	s.mu.Unlock()
+	if existingGoalStatus != "" {
+		if _, err := b.request(s, proc, ctx, "goal", map[string]interface{}{"op": "drop"}, 15*time.Second); err != nil {
+			return err
+		}
+	}
+
+	s.mu.Lock()
+	startCh, started := s.beginBackgroundGoalRunLocked()
+	s.mu.Unlock()
+
+	resp, err := b.request(s, proc, ctx, "goal", map[string]interface{}{
+		"op":        "create",
+		"objective": objective,
+	}, 15*time.Second)
+	if err != nil || !resp.Success {
+		if started {
+			s.mu.Lock()
+			s.rollbackBackgroundGoalRunLocked()
+			s.mu.Unlock()
+		}
+		if err != nil {
+			return err
+		}
+		if resp.Error != "" {
+			return fmt.Errorf("%s", resp.Error)
+		}
+		return fmt.Errorf("goal отклонён агентом")
+	}
+
+	if !started {
+		// Goal context is steered into the running turn by oh-my-pi; mirror
+		// the TUI by steering the objective into the same turn too.
+		if err := b.steer(s, objective); err != nil {
+			s.debugf("goal objective steer failed: %v", err)
+		}
+		return nil
+	}
+
+	if b.waitGoalStart(ctx, s, startCh) {
+		return nil
+	}
+	if ctx.Err() != nil {
+		s.mu.Lock()
+		s.rollbackBackgroundGoalRunLocked()
+		s.mu.Unlock()
+		return ctx.Err()
+	}
+
+	// No continuation was scheduled (goal.continuationModes lacks "rpc"):
+	// send the objective as a normal prompt so the first turn still runs.
+	s.mu.Lock()
+	s.goalRun = false
+	s.mu.Unlock()
+	if err := b.prompt(s, proc, objective); err != nil {
+		s.mu.Lock()
+		s.rollbackBackgroundGoalRunLocked()
+		s.mu.Unlock()
+		return err
+	}
+	return nil
+}
+
+// GoalOp runs a goal lifecycle operation other than create: resume, pause or
+// drop. Resume may start a continuation turn itself when RPC goal continuation
+// is enabled, so it arms the same background goal run as SetGoal.
+func (b *Bridge) GoalOp(ctx context.Context, peerID int64, op string) error {
+	s := b.session(peerID)
+	proc, err := s.waitReady(ctx)
+	if err != nil {
+		return fmt.Errorf("агент-процесс недоступен: %w", err)
+	}
+	if proc.done() {
+		return fmt.Errorf("агент-процесс недоступен")
+	}
+
+	var startCh chan struct{}
+	var started bool
+	if op == "resume" {
+		s.mu.Lock()
+		startCh, started = s.beginBackgroundGoalRunLocked()
+		s.mu.Unlock()
+	}
+
+	resp, err := b.request(s, proc, ctx, "goal", map[string]interface{}{"op": op}, 15*time.Second)
+	if err != nil || !resp.Success {
+		if started {
+			s.mu.Lock()
+			s.rollbackBackgroundGoalRunLocked()
+			s.mu.Unlock()
+		}
+		if err != nil {
+			return err
+		}
+		if resp.Error != "" {
+			return fmt.Errorf("%s", resp.Error)
+		}
+		return fmt.Errorf("goal отклонён агентом")
+	}
+
+	if op == "resume" && started {
+		if b.waitGoalStart(ctx, s, startCh) {
+			return nil
+		}
+		if ctx.Err() != nil {
+			s.mu.Lock()
+			s.rollbackBackgroundGoalRunLocked()
+			s.mu.Unlock()
+			return ctx.Err()
+		}
+		// Resumed but no continuation turn was scheduled: keep the goal
+		// active without an open background turn.
+		s.mu.Lock()
+		s.rollbackBackgroundGoalRunLocked()
+		s.mu.Unlock()
 	}
 	return nil
 }

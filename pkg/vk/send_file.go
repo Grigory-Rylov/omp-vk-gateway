@@ -197,6 +197,7 @@ func (c *BotClient) sendMessageWithAttachment(peerID int64, attachment, message 
 	if message != "" {
 		params["message"] = message
 	}
+	params["payload"] = BotSenderPayload
 
 	resp, err := c.doRequestPOST("messages.send", params)
 	if err != nil {

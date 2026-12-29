@@ -56,14 +56,18 @@ func (namedSessionsStub) ListSessionAliases(peerID int64) ([]string, string, err
 // recordingBackend is an AgentBackend that records run_agent launches.
 type recordingBackend struct {
 	namedSessionsStub
-	launched []string // "agent|task"
-	err      error
-	models   []ModelRef
-	current  string
+	launched      []string // "agent|task"
+	prompts       []string
+	goalObjective string
+	goalOp        string
+	err           error
+	models        []ModelRef
+	current       string
 }
 
 func (b *recordingBackend) EnsureSession(peerID int64) {}
 func (b *recordingBackend) ProcessMessage(ctx context.Context, message string, peerID int64) (string, error) {
+	b.prompts = append(b.prompts, message)
 	return "", nil
 }
 func (b *recordingBackend) ResetSession(ctx context.Context, peerID int64, workdir string) error {
@@ -77,6 +81,20 @@ func (b *recordingBackend) Models(ctx context.Context, peerID int64) ([]ModelRef
 }
 func (b *recordingBackend) SetModel(ctx context.Context, peerID int64, ref string) error {
 	return b.err
+}
+func (b *recordingBackend) SetGoal(ctx context.Context, peerID int64, objective string) error {
+	if b.err != nil {
+		return b.err
+	}
+	b.goalObjective = objective
+	return nil
+}
+func (b *recordingBackend) GoalOp(ctx context.Context, peerID int64, op string) error {
+	if b.err != nil {
+		return b.err
+	}
+	b.goalOp = op
+	return nil
 }
 func (b *recordingBackend) SteerText(ctx context.Context, message string, peerID int64) error {
 	return b.err

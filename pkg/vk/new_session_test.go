@@ -40,6 +40,12 @@ func (b *resetProbeBackend) Models(ctx context.Context, peerID int64) ([]ModelRe
 func (b *resetProbeBackend) SetModel(ctx context.Context, peerID int64, ref string) error {
 	return nil
 }
+func (b *resetProbeBackend) SetGoal(ctx context.Context, peerID int64, objective string) error {
+	return nil
+}
+func (b *resetProbeBackend) GoalOp(ctx context.Context, peerID int64, op string) error {
+	return nil
+}
 func (b *resetProbeBackend) SteerText(ctx context.Context, message string, peerID int64) error {
 	return nil
 }
