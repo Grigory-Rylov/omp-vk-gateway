@@ -57,6 +57,12 @@ func (b *pinTestBackend) Models(ctx context.Context, peerID int64) ([]ModelRef, 
 	return nil, "", nil
 }
 func (b *pinTestBackend) SetModel(ctx context.Context, peerID int64, ref string) error { return nil }
+func (b *pinTestBackend) SetGoal(ctx context.Context, peerID int64, objective string) error {
+	return nil
+}
+func (b *pinTestBackend) GoalOp(ctx context.Context, peerID int64, op string) error {
+	return nil
+}
 func (b *pinTestBackend) SteerText(ctx context.Context, message string, peerID int64) error {
 	return nil
 }
@@ -145,6 +151,28 @@ func TestPinFirstMessageOfSession(t *testing.T) {
 	h.ProcessMessageFrom("новая задача", 2001, 13)
 	if pins := stub.pinLog(); len(pins) != 2 || pins[1].cmid != 13 {
 		t.Fatalf("expected new pin of cmid 13 after /clear, got %v", pins)
+	}
+}
+
+func TestGoalPinsCurrentMessageAndDropUnpins(t *testing.T) {
+	stub, client := newPinStub(t)
+	be := &pinTestBackend{}
+	h := NewBotHandler(client, be, nil, 0, 0, "", nil)
+
+	h.ProcessMessageFrom("первая задача", 2001, 11)
+	h.ProcessMessageFrom("/goal ship the release", 2001, 12)
+	if pins := stub.pinLog(); len(pins) != 2 || pins[1].cmid != 12 {
+		t.Fatalf("expected /goal message cmid 12 pinned, got %v", pins)
+	}
+
+	h.ProcessMessageFrom("/goal pause", 2001, 13)
+	if unpins := stub.unpinLog(); len(unpins) != 0 {
+		t.Fatalf("pause must not unpin, got %v", unpins)
+	}
+
+	h.ProcessMessageFrom("/goal drop", 2001, 14)
+	if unpins := stub.unpinLog(); len(unpins) != 1 || unpins[0] != 2001 {
+		t.Fatalf("expected one unpin after /goal drop, got %v", unpins)
 	}
 }
 

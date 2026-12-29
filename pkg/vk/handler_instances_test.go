@@ -61,6 +61,12 @@ func (b *instanceBackend) Models(ctx context.Context, peerID int64) ([]ModelRef,
 func (b *instanceBackend) SetModel(ctx context.Context, peerID int64, ref string) error {
 	return nil
 }
+func (b *instanceBackend) SetGoal(ctx context.Context, peerID int64, objective string) error {
+	return nil
+}
+func (b *instanceBackend) GoalOp(ctx context.Context, peerID int64, op string) error {
+	return nil
+}
 func (b *instanceBackend) SteerText(ctx context.Context, message string, peerID int64) error {
 	return nil
 }

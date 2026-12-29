@@ -707,6 +707,10 @@ func (b *Bridge) ProcessMessage(ctx context.Context, message string, peerID int6
 	s.lastSentText = ""
 	s.steerPending = false
 	s.steerAnswer = false
+	s.goalRun = false
+	s.goalStatus = ""
+	s.goalStartCh = nil
+	s.backgroundTurn = false
 	s.resetSubagentStateLocked()
 	s.lastPrompt = message
 	b.persistStateLocked(s)
@@ -1033,6 +1037,177 @@ func (b *Bridge) setModelOnProcess(ctx context.Context, s *peerSession, proc *pr
 			return fmt.Errorf("%s", resp.Error)
 		}
 		return fmt.Errorf("set_model отклонено агентом")
+	}
+	return nil
+}
+
+// goalStartTimeout bounds how long SetGoal waits for oh-my-pi to schedule the
+// first goal continuation turn itself (goal.continuationModes includes "rpc")
+// before falling back to sending the objective as a normal prompt.
+var goalStartTimeout = 2 * time.Second
+
+func (b *Bridge) waitGoalStart(ctx context.Context, s *peerSession, startCh chan struct{}) bool {
+	select {
+	case <-startCh:
+		s.mu.Lock()
+		if s.goalStartCh == startCh {
+			s.goalStartCh = nil
+		}
+		s.mu.Unlock()
+		return true
+	case <-time.After(goalStartTimeout):
+		s.mu.Lock()
+		if s.goalStartCh == startCh {
+			s.goalStartCh = nil
+		}
+		s.mu.Unlock()
+		return false
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// SetGoal starts goal mode on the peer's session with objective, matching the
+// TUI `/goal <objective>` lifecycle: the goal is journaled, the goal tool is
+// enabled, and goal context is attached to the goal turns. When oh-my-pi is
+// configured to auto-continue goals over RPC, goal create starts the first
+// continuation turn itself and SetGoal keeps a background turn open across
+// continuation turns until the goal finishes or the session settles. Without
+// RPC continuation it sends objective as the first prompt.
+func (b *Bridge) SetGoal(ctx context.Context, peerID int64, objective string) error {
+	objective = strings.TrimSpace(objective)
+	if objective == "" {
+		return fmt.Errorf("цель не указана")
+	}
+	s := b.session(peerID)
+	proc, err := s.waitReady(ctx)
+	if err != nil {
+		return fmt.Errorf("агент-процесс недоступен: %w", err)
+	}
+	if proc.done() {
+		return fmt.Errorf("агент-процесс недоступен")
+	}
+
+	// oh-my-pi allows only one goal at a time: a leftover paused (or
+	// otherwise unfinished) goal makes "create" fail with "Resume or drop
+	// the paused goal before creating another", so drop it first.
+	s.mu.Lock()
+	existingGoalStatus := s.goalStatus
+	s.mu.Unlock()
+	if existingGoalStatus != "" {
+		if _, err := b.request(s, proc, ctx, "goal", map[string]interface{}{"op": "drop"}, 15*time.Second); err != nil {
+			return err
+		}
+	}
+
+	s.mu.Lock()
+	startCh, started := s.beginBackgroundGoalRunLocked()
+	s.mu.Unlock()
+
+	resp, err := b.request(s, proc, ctx, "goal", map[string]interface{}{
+		"op":        "create",
+		"objective": objective,
+	}, 15*time.Second)
+	if err != nil || !resp.Success {
+		if started {
+			s.mu.Lock()
+			s.rollbackBackgroundGoalRunLocked()
+			s.mu.Unlock()
+		}
+		if err != nil {
+			return err
+		}
+		if resp.Error != "" {
+			return fmt.Errorf("%s", resp.Error)
+		}
+		return fmt.Errorf("goal отклонён агентом")
+	}
+
+	if !started {
+		// Goal context is steered into the running turn by oh-my-pi; mirror
+		// the TUI by steering the objective into the same turn too.
+		if err := b.steer(s, objective); err != nil {
+			s.debugf("goal objective steer failed: %v", err)
+		}
+		return nil
+	}
+
+	if b.waitGoalStart(ctx, s, startCh) {
+		return nil
+	}
+	if ctx.Err() != nil {
+		s.mu.Lock()
+		s.rollbackBackgroundGoalRunLocked()
+		s.mu.Unlock()
+		return ctx.Err()
+	}
+
+	// No continuation was scheduled (goal.continuationModes lacks "rpc"):
+	// send the objective as a normal prompt so the first turn still runs.
+	s.mu.Lock()
+	s.goalRun = false
+	s.mu.Unlock()
+	if err := b.prompt(s, proc, objective); err != nil {
+		s.mu.Lock()
+		s.rollbackBackgroundGoalRunLocked()
+		s.mu.Unlock()
+		return err
+	}
+	return nil
+}
+
+// GoalOp runs a goal lifecycle operation other than create: resume, pause or
+// drop. Resume may start a continuation turn itself when RPC goal continuation
+// is enabled, so it arms the same background goal run as SetGoal.
+func (b *Bridge) GoalOp(ctx context.Context, peerID int64, op string) error {
+	s := b.session(peerID)
+	proc, err := s.waitReady(ctx)
+	if err != nil {
+		return fmt.Errorf("агент-процесс недоступен: %w", err)
+	}
+	if proc.done() {
+		return fmt.Errorf("агент-процесс недоступен")
+	}
+
+	var startCh chan struct{}
+	var started bool
+	if op == "resume" {
+		s.mu.Lock()
+		startCh, started = s.beginBackgroundGoalRunLocked()
+		s.mu.Unlock()
+	}
+
+	resp, err := b.request(s, proc, ctx, "goal", map[string]interface{}{"op": op}, 15*time.Second)
+	if err != nil || !resp.Success {
+		if started {
+			s.mu.Lock()
+			s.rollbackBackgroundGoalRunLocked()
+			s.mu.Unlock()
+		}
+		if err != nil {
+			return err
+		}
+		if resp.Error != "" {
+			return fmt.Errorf("%s", resp.Error)
+		}
+		return fmt.Errorf("goal отклонён агентом")
+	}
+
+	if op == "resume" && started {
+		if b.waitGoalStart(ctx, s, startCh) {
+			return nil
+		}
+		if ctx.Err() != nil {
+			s.mu.Lock()
+			s.rollbackBackgroundGoalRunLocked()
+			s.mu.Unlock()
+			return ctx.Err()
+		}
+		// Resumed but no continuation turn was scheduled: keep the goal
+		// active without an open background turn.
+		s.mu.Lock()
+		s.rollbackBackgroundGoalRunLocked()
+		s.mu.Unlock()
 	}
 	return nil
 }

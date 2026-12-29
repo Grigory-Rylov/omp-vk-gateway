@@ -79,6 +79,11 @@ type AgentBackend interface {
 	Models(ctx context.Context, peerID int64) (models []ModelRef, current string, err error)
 	// SetModel switches the peer's model by "provider/id" reference.
 	SetModel(ctx context.Context, peerID int64, ref string) error
+	// SetGoal starts goal mode on the peer's session with objective,
+	// mirroring oh-my-pi's `/goal <objective>` command.
+	SetGoal(ctx context.Context, peerID int64, objective string) error
+	// GoalOp runs a goal lifecycle operation: resume, pause or drop.
+	GoalOp(ctx context.Context, peerID int64, op string) error
 
 	// SteerText injects a message into the peer's running turn.
 	SteerText(ctx context.Context, message string, peerID int64) error
@@ -267,6 +272,10 @@ func (h *BotHandler) processMessage(message string, peerID, cmid int64) string {
 
 	command := extractCommand(message)
 
+	if objective, ok := parseGoalCommand(command); ok {
+		return h.handleGoalCommand(objective, peerID, cmid)
+	}
+
 	if agent, task, ok := parseRunAgentDispatch(command); ok && h.agentNames[agent] {
 		if task == "" {
 			return "\u0417\u0430\u0434\u0430\u0439 \u0437\u0430\u0434\u0430\u0447\u0443: @" + agent + " <\u0437\u0430\u0434\u0430\u0447\u0430> \u2014 \u0437\u0430\u043f\u0443\u0441\u0442\u0438\u0442 \u044d\u0442\u043e\u0433\u043e \u0441\u0430\u0431\u0430\u0433\u0435\u043d\u0442\u0430 \u043d\u0430\u043f\u0440\u044f\u043c\u0443\u044e."
@@ -428,6 +437,63 @@ func (h *BotHandler) getPeerMutex(peerID int64) *sync.Mutex {
 	return mu
 }
 
+// parseGoalCommand recognizes `/goal <objective>` (and bare `/goal`).
+// Everything after the command word is the objective, preserved verbatim
+// except for surrounding whitespace.
+func parseGoalCommand(command string) (string, bool) {
+	if !strings.HasPrefix(command, "/goal") {
+		return "", false
+	}
+	rest := command[len("/goal"):]
+	if rest == "" {
+		return "", true
+	}
+	if rest[0] != ' ' && rest[0] != '\t' && rest[0] != '\n' && rest[0] != '\r' {
+		return "", false
+	}
+	return strings.TrimSpace(rest), true
+}
+
+func (h *BotHandler) handleGoalCommand(arg string, peerID int64, cmid int64) string {
+	arg = strings.TrimSpace(arg)
+	if arg == "" {
+		return "Укажите задачу: /goal <задача>, либо /goal resume|pause|drop"
+	}
+	first, rest, _ := strings.Cut(arg, " ")
+	switch strings.ToLower(first) {
+	case "resume", "pause", "drop":
+		op := strings.ToLower(first)
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		if err := h.backend.GoalOp(ctx, peerID, op); err != nil {
+			return fmt.Sprintf("❌ Не удалось выполнить /goal %s: %v", op, err)
+		}
+		if op == "drop" {
+			h.unpinSessionTask(peerID, h.activeSessionAlias(peerID), true)
+		}
+		switch op {
+		case "resume":
+			return "▶️ Goal-режим возобновлён"
+		case "pause":
+			return "⏸ Goal-режим поставлен на паузу"
+		default:
+			return "🗑 Goal сброшен"
+		}
+	case "set":
+		arg = strings.TrimSpace(rest)
+		if arg == "" {
+			return "Укажите задачу: /goal <задача>"
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := h.backend.SetGoal(ctx, peerID, arg); err != nil {
+		return fmt.Sprintf("❌ Не удалось включить goal-режим: %v", err)
+	}
+	h.pinGoalMessage(peerID, cmid)
+	return "🎯 Goal-режим включён: " + truncateText(arg, 200, "…")
+}
+
 func extractCommand(message string) string {
 	message = strings.TrimSpace(message)
 
@@ -486,6 +552,8 @@ func (h *BotHandler) handleCommand(input string, peerID int64) string {
 			"/save <имя> — Сохранить текущую сессию под именем <имя>\n" +
 			"/sessions — Список сессий; меньше 7 — кнопки переключения (▶ — активная)\n" +
 			"/del <имя> (/delete) — Удалить сессию\n" +
+			"/goal <задача> — Включить goal-режим oh-my-pi с задачей (как /goal в агенте)\n" +
+			"/goal resume|pause|drop — Управление текущей целью\n" +
 			"/status — Статус агента: модель, сессия, контекст, токены последней сессии, GPU (если есть nvidia-smi)\n" +
 			"/log — Отправить файлы из папки debug/\n" +
 			"/m, /models — Список доступных моделей\n" +

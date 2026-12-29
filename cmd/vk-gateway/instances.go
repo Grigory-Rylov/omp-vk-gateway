@@ -149,6 +149,22 @@ func (r *instanceRouter) SetModel(ctx context.Context, peerID int64, ref string)
 	return bridge.SetModel(ctx, peerID, ref)
 }
 
+func (r *instanceRouter) SetGoal(ctx context.Context, peerID int64, objective string) error {
+	bridge, err := r.bridgeFor(peerID)
+	if err != nil {
+		return err
+	}
+	return bridge.SetGoal(ctx, peerID, objective)
+}
+
+func (r *instanceRouter) GoalOp(ctx context.Context, peerID int64, op string) error {
+	bridge, err := r.bridgeFor(peerID)
+	if err != nil {
+		return err
+	}
+	return bridge.GoalOp(ctx, peerID, op)
+}
+
 func (r *instanceRouter) SteerText(ctx context.Context, message string, peerID int64) error {
 	bridge, err := r.bridgeFor(peerID)
 	if err != nil {

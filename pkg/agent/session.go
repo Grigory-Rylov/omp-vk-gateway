@@ -53,6 +53,15 @@ type peerSession struct {
 	resetCh        chan struct{}
 	resetRequested bool
 	closed         bool
+	// goalRun marks a background goal-mode run started by /goal: the turn
+	// stays open across goal continuation turns until the goal completes or
+	// the RPC session settles. goalStatus mirrors the latest goal_updated
+	// event; backgroundTurn means no ProcessMessage waiter owns the turn, so
+	// the final text goes straight to the text sink.
+	goalRun        bool
+	goalStatus     string
+	goalStartCh    chan struct{}
+	backgroundTurn bool
 	// badToolRetries counts consecutive terminal completions of the current
 	// turn whose final text looked like a leaked tool-call attempt; reset on
 	// every fresh turn and on any clean completion.
@@ -346,6 +355,10 @@ func (s *peerSession) requestReset(workdir string) {
 	s.switchRequested = false
 	s.turnActive = false
 	s.turnAborted = true
+	s.goalRun = false
+	s.goalStatus = ""
+	s.goalStartCh = nil
+	s.backgroundTurn = false
 	proc := s.proc
 	if proc != nil && !proc.done() {
 		go proc.kill()
@@ -444,7 +457,7 @@ func (s *peerSession) abortTurn() {
 	if proc == nil || proc.done() || !proc.ready() {
 		s.mu.Lock()
 		if s.turnActive {
-			s.deliverTurnLocked(turnResult{aborted: true})
+			s.settleTurnLocked(turnResult{aborted: true})
 		}
 		s.mu.Unlock()
 		return
@@ -459,10 +472,80 @@ func (s *peerSession) abortTurn() {
 		time.Sleep(15 * time.Second)
 		s.mu.Lock()
 		if s.turnActive && s.turnAborted {
-			s.deliverTurnLocked(turnResult{aborted: true})
+			s.settleTurnLocked(turnResult{aborted: true})
 		}
 		s.mu.Unlock()
 	}()
+}
+
+// beginBackgroundGoalRunLocked arms the peer for a goal turn that no
+// ProcessMessage owns. It returns a channel signaled on the first agent_start
+// and whether this call started a fresh turn (false when joining a running
+// one, whose goal context is steered into the existing turn).
+func (s *peerSession) beginBackgroundGoalRunLocked() (chan struct{}, bool) {
+	if s.turnActive {
+		s.goalRun = true
+		s.goalStatus = "active"
+		return nil, false
+	}
+	s.turnActive = true
+	s.turnAborted = false
+	s.badToolRetries = 0
+	s.turnText.Reset()
+	s.turnStreamText.Reset()
+	s.turnThinking.Reset()
+	s.turnError = ""
+	s.lastSentText = ""
+	s.steerPending = false
+	s.steerAnswer = false
+	s.resetSubagentStateLocked()
+	s.lastPrompt = ""
+	s.goalRun = true
+	s.goalStatus = "active"
+	startCh := make(chan struct{}, 1)
+	s.goalStartCh = startCh
+	s.backgroundTurn = true
+	for {
+		select {
+		case <-s.resetCh:
+			continue
+		default:
+		}
+		break
+	}
+	return startCh, true
+}
+
+// rollbackBackgroundGoalRunLocked undoes beginBackgroundGoalRunLocked when
+// the goal RPC is refused before any turn could start.
+func (s *peerSession) rollbackBackgroundGoalRunLocked() {
+	s.turnActive = false
+	s.goalRun = false
+	s.goalStatus = ""
+	s.goalStartCh = nil
+	s.backgroundTurn = false
+}
+
+// settleTurnLocked finalizes a turn: background goal turns have no
+// ProcessMessage waiter, so they only clear the active flag instead of
+// leaving a result in turnDone for the next waiter to misread.
+func (s *peerSession) settleTurnLocked(res turnResult) {
+	if s.backgroundTurn {
+		s.finalizeBackgroundTurnLocked()
+		return
+	}
+	s.deliverTurnLocked(res)
+}
+
+func (s *peerSession) finalizeBackgroundTurnLocked() {
+	if !s.turnActive {
+		return
+	}
+	s.turnActive = false
+	if s.lastPrompt != "" {
+		s.lastPrompt = ""
+		s.bridge.persistStateLocked(s)
+	}
 }
 
 // deliverTurnLocked finalizes the turn exactly once. Caller holds s.mu.
@@ -491,6 +574,10 @@ func (s *peerSession) close() {
 	s.mu.Lock()
 	s.closed = true
 	s.turnActive = false
+	s.goalRun = false
+	s.goalStatus = ""
+	s.goalStartCh = nil
+	s.backgroundTurn = false
 	proc := s.proc
 	s.mu.Unlock()
 	if proc != nil {
@@ -538,6 +625,12 @@ func (b *Bridge) handleEvent(s *peerSession, proc *process, line string) {
 	switch strOf(frame["type"]) {
 	case "ready":
 		go b.negotiate(s, proc, line)
+	case "agent_start":
+		b.handleAgentStart(s)
+	case "goal_updated":
+		b.handleGoalUpdated(s, frame)
+	case "session_settled":
+		b.handleSessionSettled(s)
 	case "message_update":
 		b.handleMessageUpdate(s, frame)
 	case "message_start":
@@ -556,6 +649,69 @@ func (b *Bridge) handleEvent(s *peerSession, proc *process, line string) {
 		b.handleSubagentProgress(s, frame)
 	case "subagent_event":
 		b.handleSubagentEvent(s, frame)
+	}
+}
+
+// handleAgentStart wakes a SetGoal wait that is deciding whether oh-my-pi
+// scheduled a goal continuation turn itself.
+func (b *Bridge) handleAgentStart(s *peerSession) {
+	s.mu.Lock()
+	ch := s.goalStartCh
+	s.mu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// handleGoalUpdated mirrors the goal lifecycle status so goal continuation
+// turns know whether another turn is coming. A nil goal clears the status.
+func (b *Bridge) handleGoalUpdated(s *peerSession, frame map[string]interface{}) {
+	status := ""
+	if goal, ok := frame["goal"].(map[string]interface{}); ok && goal != nil {
+		status = strOf(goal["status"])
+	}
+	s.mu.Lock()
+	s.goalStatus = status
+	s.mu.Unlock()
+}
+
+// handleSessionSettled closes a background goal run when oh-my-pi has no
+// further continuation turn pending (goal completed/dropped/paused, or the
+// continuation was suppressed after a no-progress turn).
+func (b *Bridge) handleSessionSettled(s *peerSession) {
+	s.mu.Lock()
+	if !s.turnActive || !s.goalRun {
+		s.mu.Unlock()
+		return
+	}
+	text := s.turnText.String()
+	if text == "" {
+		text = s.turnStreamText.String()
+	}
+	if text == s.lastSentText {
+		text = ""
+	}
+	background := s.backgroundTurn
+	s.turnText.Reset()
+	s.turnStreamText.Reset()
+	s.turnThinking.Reset()
+	s.turnError = ""
+	s.lastSentText = ""
+	s.steerPending = false
+	s.steerAnswer = false
+	s.badToolRetries = 0
+	s.goalRun = false
+	s.goalStatus = ""
+	s.goalStartCh = nil
+	s.resetSubagentStateLocked()
+	s.settleTurnLocked(turnResult{text: text})
+	s.backgroundTurn = false
+	s.mu.Unlock()
+	if background && text != "" {
+		b.deliverAssistantText(s, text)
 	}
 }
 
@@ -829,6 +985,30 @@ func (b *Bridge) handleAgentEnd(s *peerSession, frame map[string]interface{}) {
 		text = ""
 	}
 	aborted := s.turnAborted
+	thinking := s.turnThinking.String()
+	if s.goalRun && s.goalStatus == "active" && !aborted {
+		// Goal continuation segment finished while the goal is still active:
+		// deliver any text not already sent at message_end, reset per-segment
+		// buffers, and keep the turn open for the next continuation.
+		s.turnText.Reset()
+		s.turnStreamText.Reset()
+		s.turnThinking.Reset()
+		s.turnError = ""
+		s.lastSentText = ""
+		s.steerPending = false
+		s.steerAnswer = false
+		s.badToolRetries = 0
+		proc := s.proc
+		s.mu.Unlock()
+		if text != "" {
+			b.deliverAssistantText(s, text)
+		}
+		if thinking != "" {
+			b.mirrorLine(s, "💭 "+strings.TrimSpace(thinking))
+		}
+		b.refreshSessionState(s, proc)
+		return
+	}
 	if text == "" && !aborted && s.lastSentText == "" {
 		if s.turnError != "" {
 			text = "✘ Ошибка модели: " + s.turnError
@@ -836,7 +1016,7 @@ func (b *Bridge) handleAgentEnd(s *peerSession, frame map[string]interface{}) {
 			text = "✅ Готово"
 		}
 	}
-	thinking := s.turnThinking.String()
+	background := s.backgroundTurn
 	s.turnText.Reset()
 	s.turnStreamText.Reset()
 	s.turnThinking.Reset()
@@ -844,6 +1024,9 @@ func (b *Bridge) handleAgentEnd(s *peerSession, frame map[string]interface{}) {
 	s.lastSentText = ""
 	s.steerPending = false
 	s.steerAnswer = false
+	s.goalRun = false
+	s.goalStatus = ""
+	s.goalStartCh = nil
 
 	if !aborted && looksLikeBadToolCall(text) && s.badToolRetries < maxBadToolRetries {
 		// The model emitted a tool-call attempt as plain text: nothing was
@@ -865,10 +1048,14 @@ func (b *Bridge) handleAgentEnd(s *peerSession, frame map[string]interface{}) {
 	s.badToolRetries = 0
 	s.debugf("agent_end (terminal), %d chars, aborted=%v", len(text), aborted)
 	s.resetSubagentStateLocked()
-	s.deliverTurnLocked(turnResult{text: text, aborted: aborted})
+	s.settleTurnLocked(turnResult{text: text, aborted: aborted})
+	s.backgroundTurn = false
 	s.mu.Unlock()
 	if thinking != "" {
 		b.mirrorLine(s, "💭 "+strings.TrimSpace(thinking))
+	}
+	if background && text != "" {
+		b.deliverAssistantText(s, text)
 	}
 	// Turn settled: re-capture the session id/file (it can rotate between
 	// turns) and persist for a later --resume.
@@ -885,7 +1072,7 @@ func (b *Bridge) retryBadToolCall(s *peerSession, proc *process) {
 		s.mu.Lock()
 		if s.turnActive {
 			s.turnAborted = true
-			s.deliverTurnLocked(turnResult{aborted: true})
+			s.settleTurnLocked(turnResult{aborted: true})
 		}
 		s.mu.Unlock()
 		return
@@ -895,7 +1082,7 @@ func (b *Bridge) retryBadToolCall(s *peerSession, proc *process) {
 		s.mu.Lock()
 		if s.turnActive {
 			s.turnAborted = true
-			s.deliverTurnLocked(turnResult{aborted: true})
+			s.settleTurnLocked(turnResult{aborted: true})
 		}
 		s.mu.Unlock()
 	}

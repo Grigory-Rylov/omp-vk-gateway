@@ -30,6 +30,12 @@ func (b *statusTestBackend) Models(ctx context.Context, peerID int64) ([]ModelRe
 	return nil, "", nil
 }
 func (b *statusTestBackend) SetModel(ctx context.Context, peerID int64, ref string) error { return nil }
+func (b *statusTestBackend) SetGoal(ctx context.Context, peerID int64, objective string) error {
+	return nil
+}
+func (b *statusTestBackend) GoalOp(ctx context.Context, peerID int64, op string) error {
+	return nil
+}
 func (b *statusTestBackend) SteerText(ctx context.Context, message string, peerID int64) error {
 	return nil
 }

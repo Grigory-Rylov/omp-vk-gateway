@@ -124,6 +124,33 @@ func (h *BotHandler) pinSessionTask(peerID, cmid int64) {
 	}
 }
 
+// pinGoalMessage pins the /goal message itself, replacing any previous pin
+// (unlike pinSessionTask, which only pins the first message of a session).
+// The cmid is remembered as the session's task message, so switching back
+// to the session re-pins it.
+func (h *BotHandler) pinGoalMessage(peerID, cmid int64) {
+	if cmid == 0 || h.vkClient == nil {
+		return
+	}
+	if err := h.vkClient.PinMessage(peerID, cmid); err != nil {
+		if h.log != nil {
+			h.log.WarnLogf("pin goal message cmid=%d for peer %d: %v", cmid, peerID, err)
+		}
+		return
+	}
+	alias := h.activeSessionAlias(peerID)
+	h.pinMu.Lock()
+	if h.pinnedTasks[peerID] == nil {
+		h.pinnedTasks[peerID] = make(map[string]int64)
+	}
+	h.pinnedTasks[peerID][alias] = cmid
+	h.savePinStateLocked()
+	h.pinMu.Unlock()
+	if h.log != nil {
+		h.log.InfoLogf("Pinned goal message cmid=%d for peer %d (session %q)", cmid, peerID, alias)
+	}
+}
+
 // unpinSessionTask removes the pin of the given session. forget drops the
 // session's remembered task message too (used when the session is reset);
 // otherwise the message stays remembered so switching back re-pins it.
