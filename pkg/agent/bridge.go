@@ -700,6 +700,7 @@ func (b *Bridge) ProcessMessage(ctx context.Context, message string, peerID int6
 	s.turnActive = true
 	s.turnAborted = false
 	s.badToolRetries = 0
+	s.modelRetries = 0
 	s.turnText.Reset()
 	s.turnStreamText.Reset()
 	s.turnThinking.Reset()

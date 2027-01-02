@@ -66,6 +66,10 @@ type peerSession struct {
 	// turn whose final text looked like a leaked tool-call attempt; reset on
 	// every fresh turn and on any clean completion.
 	badToolRetries int
+	// modelRetries counts automatic re-sends of the current turn after the
+	// model endpoint was unreachable (engine restarting); reset on every
+	// fresh turn and on any clean completion.
+	modelRetries int
 	// subagentLine dedupes mirrored subagent progress lines per subagent
 	// (key = subagent id, else agent#index); subagentThink buffers the
 	// reasoning deltas of a subagent assistant message (events level) so they
@@ -986,6 +990,7 @@ func (b *Bridge) handleAgentEnd(s *peerSession, frame map[string]interface{}) {
 	}
 	aborted := s.turnAborted
 	thinking := s.turnThinking.String()
+	modelErr := s.turnError
 	if s.goalRun && s.goalStatus == "active" && !aborted {
 		// Goal continuation segment finished while the goal is still active:
 		// deliver any text not already sent at message_end, reset per-segment
@@ -1010,8 +1015,8 @@ func (b *Bridge) handleAgentEnd(s *peerSession, frame map[string]interface{}) {
 		return
 	}
 	if text == "" && !aborted && s.lastSentText == "" {
-		if s.turnError != "" {
-			text = "✘ Ошибка модели: " + s.turnError
+		if modelErr != "" {
+			text = "✘ Ошибка модели: " + modelErr
 		} else {
 			text = "✅ Готово"
 		}
@@ -1028,6 +1033,24 @@ func (b *Bridge) handleAgentEnd(s *peerSession, frame map[string]interface{}) {
 	s.goalStatus = ""
 	s.goalStartCh = nil
 
+	if !aborted && modelErr != "" && isTransientModelError(modelErr) && s.modelRetries < maxModelRetries {
+		// The model endpoint was unreachable (the engine is restarting): the
+		// turn did not run, so re-send its prompt after a backoff instead of
+		// ending it with an error. The turn stays active, so the waiter gets
+		// the retry's result.
+		s.modelRetries++
+		attempt := s.modelRetries
+		prompt := s.lastPrompt
+		proc := s.proc
+		s.mu.Unlock()
+		if b.log != nil {
+			b.log.WarnLogf("peer %d: model unreachable, re-sending the turn in %s (attempt %d/%d): %.200s", s.peerID, modelRetryDelay(attempt), attempt, maxModelRetries, modelErr)
+		}
+		s.debugf("agent_end (terminal) = model unreachable, retry %d/%d", attempt, maxModelRetries)
+		go b.retryModelError(s, proc, prompt, attempt)
+		return
+	}
+	s.modelRetries = 0
 	if !aborted && looksLikeBadToolCall(text) && s.badToolRetries < maxBadToolRetries {
 		// The model emitted a tool-call attempt as plain text: nothing was
 		// executed, so the agent ended its turn on that message. Hide the
@@ -1060,6 +1083,83 @@ func (b *Bridge) handleAgentEnd(s *peerSession, frame map[string]interface{}) {
 	// Turn settled: re-capture the session id/file (it can rotate between
 	// turns) and persist for a later --resume.
 	b.refreshSessionState(s, s.proc)
+}
+
+// maxModelRetries caps the automatic re-sends of a turn whose model call
+// failed because the endpoint was unreachable (engine restarting). The
+// backoff grows 5s -> 30s, so the budget covers ~20 minutes of downtime.
+const maxModelRetries = 40
+
+// isTransientModelError reports whether a model error means the endpoint was
+// unreachable (engine restarting / down) rather than a request the model
+// rejected. Such a turn is re-sent after a backoff instead of ending.
+func isTransientModelError(msg string) bool {
+	lower := strings.ToLower(msg)
+	for _, needle := range []string{
+		"couldn't connect to",
+		"connection refused",
+		"retry budget exhausted",
+		"econnrefused",
+		"econnreset",
+		"etimedout",
+		"fetch failed",
+		"socket hang up",
+		"stream closed before a finish_reason",
+		"502 bad gateway",
+		"503 service unavailable",
+		"504 gateway timeout",
+	} {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+// modelRetryDelay is the backoff before re-sending a turn after an
+// unreachable model: 5s, 10s, 20s, then 30s.
+func modelRetryDelay(attempt int) time.Duration {
+	switch {
+	case attempt <= 1:
+		return 5 * time.Second
+	case attempt == 2:
+		return 10 * time.Second
+	case attempt == 3:
+		return 20 * time.Second
+	default:
+		return 30 * time.Second
+	}
+}
+
+// retryModelError re-sends the turn's prompt after the model endpoint was
+// unreachable. The turn stays active, so the waiter gets the retry's result.
+func (b *Bridge) retryModelError(s *peerSession, proc *process, prompt string, attempt int) {
+	time.Sleep(modelRetryDelay(attempt))
+	if proc == nil || proc.done() {
+		s.debugf("model retry skipped, process gone")
+		s.mu.Lock()
+		if s.turnActive {
+			s.turnAborted = true
+			s.settleTurnLocked(turnResult{aborted: true})
+		}
+		s.mu.Unlock()
+		return
+	}
+	s.mu.Lock()
+	active := s.turnActive && !s.turnAborted
+	s.mu.Unlock()
+	if !active {
+		return
+	}
+	if err := b.prompt(s, proc, prompt); err != nil {
+		s.debugf("model retry prompt failed: %v", err)
+		s.mu.Lock()
+		if s.turnActive {
+			s.turnAborted = true
+			s.settleTurnLocked(turnResult{aborted: true})
+		}
+		s.mu.Unlock()
+	}
 }
 
 // retryBadToolCall asks the model to retry a turn that terminated on a

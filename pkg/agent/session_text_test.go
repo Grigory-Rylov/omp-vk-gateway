@@ -3,6 +3,7 @@ package agent
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestNonTextAssistantMessageKeepsLastFinalText(t *testing.T) {
@@ -231,5 +232,74 @@ func TestErrorWithTextKeepsText(t *testing.T) {
 	res := <-s.turnDone
 	if res.text != "" {
 		t.Fatalf("turn result = %q, want empty (text already delivered)", res.text)
+	}
+}
+
+func TestTransientModelErrorRetriesInsteadOfSettling(t *testing.T) {
+	b := &Bridge{}
+	s := &peerSession{
+		bridge:     b,
+		turnActive: true,
+		peerID:     2000000001,
+		turnDone:   make(chan turnResult, 1),
+		lastPrompt: "do the thing",
+	}
+	assistant := map[string]interface{}{"message": map[string]interface{}{
+		"role":        "assistant",
+		"content":     []interface{}{},
+		"stopReason":  "error",
+		"errorStatus": float64(0),
+		"errorMessage": "Retry budget exhausted after 10 retries: Couldn't connect to 192.168.1.213:8888 " +
+			"(connection refused). Check that the server is running and reachable.",
+	}}
+
+	b.handleMessageStart(s, assistant)
+	b.handleMessageEnd(s, assistant)
+	b.handleAgentEnd(s, map[string]interface{}{})
+
+	select {
+	case res := <-s.turnDone:
+		t.Fatalf("turn settled on a transient model error: %+v", res)
+	default:
+	}
+	if s.modelRetries != 1 {
+		t.Fatalf("modelRetries = %d, want 1", s.modelRetries)
+	}
+	if !s.turnActive {
+		t.Fatalf("turn closed on a transient model error")
+	}
+}
+
+func TestTransientModelErrorClassification(t *testing.T) {
+	transient := []string{
+		"Couldn't connect to 192.168.1.213:8888 (connection refused). Check that the server is running and reachable.",
+		"Retry budget exhausted after 10 retries: Couldn't connect to 192.168.1.213:8888 (connection refused).",
+		"fetch failed",
+		"OpenAI completions stream closed before a finish_reason was received",
+		"503 Service Unavailable",
+	}
+	for _, msg := range transient {
+		if !isTransientModelError(msg) {
+			t.Fatalf("isTransientModelError(%q) = false, want true", msg)
+		}
+	}
+	permanent := []string{
+		"prompt and output exceed capacity minus 16 reserved tokens",
+		"400 invalid request",
+		"unknown model",
+	}
+	for _, msg := range permanent {
+		if isTransientModelError(msg) {
+			t.Fatalf("isTransientModelError(%q) = true, want false", msg)
+		}
+	}
+}
+
+func TestModelRetryDelayBackoff(t *testing.T) {
+	want := []time.Duration{5 * time.Second, 10 * time.Second, 20 * time.Second, 30 * time.Second, 30 * time.Second}
+	for i, w := range want {
+		if got := modelRetryDelay(i + 1); got != w {
+			t.Fatalf("modelRetryDelay(%d) = %s, want %s", i+1, got, w)
+		}
 	}
 }
